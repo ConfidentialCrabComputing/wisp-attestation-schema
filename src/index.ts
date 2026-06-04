@@ -12,3 +12,29 @@ export {
   verifySignedExpectedDocument,
   toEd25519PublicKeyPem,
 } from "./envelope.js";
+export {
+  AttestationStatus,
+  AttestationFailureReason,
+  DEFAULT_TCB_POLICY,
+  emptyExpected,
+  pinToExpected,
+  pendingAttestation,
+  verifyAttestation,
+  type AttestationResult,
+  type EventLogEntry,
+  type AttestationInfo,
+  type AttestationResponse,
+  type ExpectedPinSet,
+  type HardwarePolicy,
+  type QuoteVerification,
+  type QuoteVerifyFn,
+  type VerifyParams,
+  type VerifierDeps,
+} from "./verifier.js";
+export {
+  makeQuoteVerifier,
+  makeCollateralVerifier,
+  type DcapQvl,
+  type DcapQvlWithCollateral,
+} from "./dcap.js";
+export { loadDcapVerifyQuote } from "./dcap-runtime.js";

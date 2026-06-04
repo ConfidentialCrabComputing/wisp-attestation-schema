@@ -1,7 +1,7 @@
 {
   "name": "@confidentialcrabcomputing/attestation-schema",
-  "version": "0.1.0",
-  "description": "Shared trust core for Wisp attestation: the expected-pins document schema and Ed25519 signed-envelope verification, consumed by wisp-agent (verifier) and wisp-proxy (signer).",
+  "version": "0.2.0",
+  "description": "Shared trust core for Wisp attestation: the expected-pins document schema, Ed25519 signed-envelope verification, and the TDX quote verifier (dcap-qvl), consumed by wisp-agent (runtime enforcement) and wisp-proxy (signer + pin bootstrap).",
   "license": "UNLICENSED",
   "type": "module",
   "main": "./dist/index.js",
@@ -22,6 +22,9 @@
     "prepublishOnly": "pnpm build && pnpm test"
   },
   "dependencies": {
+    "@noble/curves": "^2.2.0",
+    "@noble/hashes": "^2.2.0",
+    "dcap-qvl": "^0.2.6",
     "zod": "^4"
   },
   "devDependencies": {

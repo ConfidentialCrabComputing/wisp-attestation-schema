@@ -1,0 +1,541 @@
+/**
+ * TEE attestation verifier (PRD §B1).
+ *
+ * Moved verbatim from wisp-agent's `kernel/attestation/verifier.ts` into this
+ * shared package so the agent (runtime enforcement) and the proxy (pin bootstrap)
+ * compute identity with the exact same code — zero drift across the boundary.
+ *
+ * Pure and dependency-injected: given the proxy's `/attestation` response, the
+ * nonce the agent generated, and the pinned expected values, it decides whether
+ * the remote `wisp-proxy` is the genuine, CI-built image running in a real Intel
+ * TDX enclave. It runs in the *agent* — a different trust domain from the proxy
+ * (T6) — and mitigates threats T1–T4.
+ *
+ * The only non-pure step (the Intel signature + TCB check via `dcap-qvl`, which
+ * needs the WASM module and network-fetched collateral) is injected as
+ * {@link QuoteVerifyFn}, keeping the algorithm itself unit-testable. See
+ * `dcap.ts` for the production wiring.
+ *
+ * Verification order is cheap→expensive and fails fast, so a cheap failure
+ * never pays for the expensive quote verification (see the
+ * "does not call the expensive quote verifier" test).
+ */
+
+import { createHash } from "node:crypto";
+import { secp256k1 } from "@noble/curves/secp256k1.js";
+import { keccak_256 } from "@noble/hashes/sha3.js";
+
+// ---------------------------------------------------------------------------
+// Public types
+// ---------------------------------------------------------------------------
+
+export enum AttestationStatus {
+  Verified = "verified",
+  Failed = "failed",
+  /** no-TEE / simulator, per policy — set by the attestor layer, not here. */
+  Unavailable = "unavailable",
+  /** never attempted yet — surfaced by the `/api/attestation` read API (B5)
+   * before the first `attest()`, so the desktop can tell "not yet checked"
+   * apart from a verification failure. */
+  Pending = "pending",
+}
+
+/** Specific failure causes so the desktop UI can explain which check failed. */
+export enum AttestationFailureReason {
+  MalformedQuote = "malformed_quote",
+  NonceMismatch = "nonce_mismatch",
+  SignerMismatch = "signer_mismatch",
+  BadSignature = "bad_signature",
+  TcbOutdated = "tcb_outdated",
+  DebugMode = "debug_mode",
+  MrOwnerNonZero = "mr_owner_nonzero",
+  HardwarePolicy = "hardware_policy",
+  EventLogMismatch = "event_log_mismatch",
+  ComposeHashMismatch = "compose_hash_mismatch",
+  MeasurementMismatch = "measurement_mismatch",
+  VerifierError = "verifier_error",
+}
+
+export interface AttestationResult {
+  status: AttestationStatus;
+  /** ISO timestamp; null if this attempt did not reach `Verified`. */
+  verifiedAt: string | null;
+  /** present when `Failed`/`Unavailable`. */
+  reason?: string;
+  /** identity actually observed (display + audit). */
+  measurements: {
+    appId?: string;
+    composeHash?: string;
+    imageDigest?: string;
+    mrtd?: string;
+    keyProvider?: string;
+  };
+  tcb?: { tdxVersion?: string; status?: string };
+  /** what we required (UI "matches expected" rows). */
+  expected: {
+    appId: string;
+    composeHash: string;
+    imageDigest: string;
+    mrtd: string;
+  };
+  nonceEchoed: boolean;
+  /** session_sig recovered to the attested address (Decision C). */
+  signerBound: boolean;
+  /** only when Decision D (TLS-in-TD) is live. */
+  tlsCertBound?: boolean;
+  /** short hash of the quote, for display. */
+  quoteFingerprint?: string;
+}
+
+/** A single dstack RTMR event-log entry (Decision B). */
+export interface EventLogEntry {
+  imr: number;
+  event_type?: number;
+  digest: string;
+  event: string;
+  event_payload?: string;
+}
+
+export interface AttestationInfo {
+  app_id?: string;
+  instance_id?: string;
+  compose_hash: string;
+  /** raw app-compose JSON; the verifier recomputes the hash + image digest. */
+  app_compose: string;
+  image_digest?: string;
+  version?: string;
+  tcb_info?: { tdx_version?: string } & Record<string, unknown>;
+}
+
+/** The proxy's `GET /attestation` response (PRD §A2). */
+export interface AttestationResponse {
+  /** TDX quote, hex or base64. */
+  quote: string;
+  /** dstack event log — JSON string, base64-of-JSON, or parsed array. */
+  event_log: string | EventLogEntry[];
+  /** in-TD ECDSA address, bound in report_data[0:32]. */
+  signing_address: string;
+  /** ECDSA over sha256("wisp-bind:v1" ‖ nonce), Decision C. */
+  session_sig: string;
+  info: AttestationInfo;
+}
+
+/** One pinned identity (Decision G allows a set: current + next). */
+export interface ExpectedPinSet {
+  appId: string;
+  composeHash: string;
+  imageDigest: string;
+  mrtd: string;
+  /** optional extra pin read from the RTMR3 event log. */
+  keyProvider?: string;
+}
+
+/**
+ * Optional hardware-policy pins. The DEBUG flag and zero mr_owner/mr_owner_config
+ * are always enforced; full `tdAttributes`/`xfam` equality is only enforced when
+ * a value is supplied here (dstack `xfam` legitimately varies, so it is not
+ * pinned by default).
+ */
+export interface HardwarePolicy {
+  allowedXfam?: string;
+  allowedTdAttributes?: string;
+}
+
+/** TCB status returned by `dcap-qvl` (Decision F policy operates on these). */
+export interface QuoteVerification {
+  status: string;
+  advisoryIds?: string[];
+}
+
+/**
+ * Injected Intel signature + TCB check. MUST reject (throw) when the quote's
+ * Intel/TDX signature is invalid; otherwise resolve with the TCB status.
+ */
+export type QuoteVerifyFn = (rawQuote: Uint8Array) => Promise<QuoteVerification>;
+
+export interface VerifyParams {
+  response: AttestationResponse;
+  /** hex, exactly 32 bytes (the agent-generated nonce). */
+  nonce: string;
+  /** active pin-sets; a quote matching any one passes (Decision G). */
+  expected: ExpectedPinSet[];
+  /** allowed TCB statuses (Decision F); defaults to `UpToDate` only. */
+  tcbPolicy?: string[];
+  hardwarePolicy?: HardwarePolicy;
+}
+
+export interface VerifierDeps {
+  verifyQuote: QuoteVerifyFn;
+  now?: () => Date;
+  /** loud logging for relaxed-TCB acceptances. */
+  logger?: (message: string) => void;
+}
+
+export const DEFAULT_TCB_POLICY: readonly string[] = ["UpToDate"];
+
+// ---------------------------------------------------------------------------
+// TDX v4 quote layout — 48-byte header + 584-byte TD report body.
+// Offsets are relative to the body (confirmed against RedPill `tinfoil.ts`).
+// ---------------------------------------------------------------------------
+
+const HEADER_LEN = 48;
+const BODY_LEN = 584;
+
+const OFF = {
+  tdAttributes: [120, 128],
+  xfam: [128, 136],
+  mrTd: [136, 184],
+  mrConfig: [184, 232],
+  mrOwner: [232, 280],
+  mrOwnerConfig: [280, 328],
+  rtmr3: [472, 520],
+  reportData: [520, 584],
+} as const;
+
+const BIND_PREFIX = "wisp-bind:v1";
+const RTMR_INDEX = 3;
+const RTMR_INIT = Buffer.alloc(48);
+
+// ---------------------------------------------------------------------------
+// Small pure helpers
+// ---------------------------------------------------------------------------
+
+function sha256(buf: Buffer): Buffer {
+  return createHash("sha256").update(buf).digest();
+}
+function sha384(buf: Buffer): Buffer {
+  return createHash("sha384").update(buf).digest();
+}
+
+/** Strip `0x`/`sha256:` prefixes and lowercase, for measurement comparisons. */
+function norm(value: string): string {
+  return value
+    .trim()
+    .replace(/^0x/i, "")
+    .replace(/^sha256:/i, "")
+    .toLowerCase();
+}
+
+/** Decode a quote that may be hex (optionally `0x`) or base64. */
+function decodeQuote(quote: string): Buffer {
+  const clean = quote.replace(/^0x/, "");
+  // Any non-hex character ⇒ treat the original as base64 (RedPill heuristic).
+  if (/[^0-9a-fA-F]/.test(clean) || clean.length % 2 !== 0) {
+    return Buffer.from(quote, "base64");
+  }
+  return Buffer.from(clean, "hex");
+}
+
+function hex(buf: Buffer): string {
+  return buf.toString("hex");
+}
+
+function isAllZero(buf: Buffer): boolean {
+  return buf.every((b) => b === 0);
+}
+
+function parseEventLog(raw: string | EventLogEntry[]): EventLogEntry[] {
+  if (Array.isArray(raw)) return raw;
+  try {
+    return JSON.parse(raw) as EventLogEntry[];
+  } catch {
+    // dstack may hand back the event log base64-encoded.
+    return JSON.parse(Buffer.from(raw, "base64").toString("utf8")) as EventLogEntry[];
+  }
+}
+
+/**
+ * dstack RTMR3 app-event digest (confirmed against a live CVM): the proxy serves
+ * an event log whose RTMR3 entries carry the raw `event` / `event_payload` and an
+ * *empty* `digest`, so we re-derive it as
+ * `SHA384(event_type_LE32 ‖ ":" ‖ event ‖ ":" ‖ payload)`. Re-deriving — rather
+ * than replaying a supplied digest — is what binds the `app-id` / `key-provider`
+ * payloads to the Intel-signed RTMR3, closing the defense-in-depth gap noted at
+ * the call site.
+ */
+function rtmrEventDigest(e: EventLogEntry): Buffer {
+  const type = Buffer.alloc(4);
+  type.writeUInt32LE(Number(e.event_type ?? 0) >>> 0, 0);
+  return sha384(
+    Buffer.concat([
+      type,
+      Buffer.from(":"),
+      Buffer.from(e.event ?? "", "utf8"),
+      Buffer.from(":"),
+      Buffer.from(e.event_payload ?? "", "hex"),
+    ]),
+  );
+}
+
+/** Replay the RTMR by extending: mr = SHA384(mr ‖ digest) over its imr-N events. */
+function replayRtmr(events: EventLogEntry[], imr: number): Buffer {
+  let mr: Buffer = RTMR_INIT;
+  for (const e of events) {
+    if (Number(e.imr) !== imr) continue;
+    mr = sha384(Buffer.concat([mr, rtmrEventDigest(e)]));
+  }
+  return mr;
+}
+
+/**
+ * Recover the Ethereum-style address that produced a 65-byte ECDSA signature in
+ * the standard `r(32) ‖ s(32) ‖ v(1)` layout (v is 0/1 or the 27/28 convention).
+ */
+function recoverAddress(sessionSig: string, messageHash: Buffer): string {
+  const sig = Buffer.from(norm(sessionSig), "hex");
+  if (sig.length !== 65) throw new Error("session_sig must be 65 bytes");
+  const recovery = sig[64] >= 27 ? sig[64] - 27 : sig[64];
+  if (recovery !== 0 && recovery !== 1) throw new Error("invalid recovery byte");
+  const point = secp256k1.Signature.fromBytes(
+    Uint8Array.from(sig.subarray(0, 64)),
+    "compact",
+  )
+    .addRecoveryBit(recovery)
+    .recoverPublicKey(Uint8Array.from(messageHash));
+  const pub = point.toBytes(false); // uncompressed: 0x04 ‖ x ‖ y
+  return Buffer.from(keccak_256(pub.subarray(1))).subarray(-20).toString("hex");
+}
+
+// ---------------------------------------------------------------------------
+// Result helpers
+// ---------------------------------------------------------------------------
+
+export function emptyExpected(): AttestationResult["expected"] {
+  return { appId: "", composeHash: "", imageDigest: "", mrtd: "" };
+}
+
+export function pinToExpected(set?: ExpectedPinSet): AttestationResult["expected"] {
+  if (!set) return emptyExpected();
+  return {
+    appId: norm(set.appId),
+    composeHash: norm(set.composeHash),
+    imageDigest: norm(set.imageDigest),
+    mrtd: norm(set.mrtd),
+  };
+}
+
+/**
+ * The result surfaced by `/api/attestation` (B5) before the first `attest()`:
+ * a well-defined `Pending` state (never a 404). Callers pass the pinned
+ * `expected` values when available so the desktop can render the "expected
+ * identity" rows even before verification runs; it defaults to empty for
+ * direct-LLM mode where no pins exist.
+ */
+export function pendingAttestation(
+  expected: AttestationResult["expected"] = emptyExpected(),
+): AttestationResult {
+  return {
+    status: AttestationStatus.Pending,
+    verifiedAt: null,
+    measurements: {},
+    expected,
+    nonceEchoed: false,
+    signerBound: false,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// The verifier
+// ---------------------------------------------------------------------------
+
+export async function verifyAttestation(
+  params: VerifyParams,
+  deps: VerifierDeps,
+): Promise<AttestationResult> {
+  const { response, nonce, expected } = params;
+  const tcbPolicy = params.tcbPolicy ?? DEFAULT_TCB_POLICY;
+  const hwPolicy = params.hardwarePolicy ?? {};
+  const measurements: AttestationResult["measurements"] = {};
+
+  const fail = (
+    reason: AttestationFailureReason,
+    flags: { nonceEchoed: boolean; signerBound: boolean },
+    extra: Partial<AttestationResult> = {},
+  ): AttestationResult => ({
+    status: AttestationStatus.Failed,
+    verifiedAt: null,
+    reason,
+    measurements,
+    expected: pinToExpected(expected[0]),
+    nonceEchoed: flags.nonceEchoed,
+    signerBound: flags.signerBound,
+    ...extra,
+  });
+
+  try {
+    // --- Decode + parse the quote body ------------------------------------
+    const quoteBytes = decodeQuote(response.quote);
+    if (quoteBytes.length < HEADER_LEN + BODY_LEN) {
+      return fail(AttestationFailureReason.MalformedQuote, {
+        nonceEchoed: false,
+        signerBound: false,
+      });
+    }
+    const body = quoteBytes.subarray(HEADER_LEN, HEADER_LEN + BODY_LEN);
+    const slice = ([a, b]: readonly [number, number]) => body.subarray(a, b);
+    const reportData = slice(OFF.reportData);
+    const mrTd = slice(OFF.mrTd);
+    const mrConfig = slice(OFF.mrConfig);
+
+    // --- Step 1: liveness / nonce echo (T3) -------------------------------
+    const nonceBytes = Buffer.from(norm(nonce), "hex");
+    const echoedNonce = reportData.subarray(32, 64);
+    if (nonceBytes.length !== 32 || !echoedNonce.equals(nonceBytes)) {
+      return fail(AttestationFailureReason.NonceMismatch, {
+        nonceEchoed: false,
+        signerBound: false,
+      });
+    }
+
+    // --- Step 2: signer binding (T4) --------------------------------------
+    const addr = norm(response.signing_address);
+    const addrBytes = Buffer.from(addr, "hex");
+    const expectedReportAddr = Buffer.alloc(32);
+    addrBytes.copy(expectedReportAddr, 12); // right-aligned (ABI word): 12 zero bytes ‖ 20-byte address
+    const bindsAddress = reportData.subarray(0, 32).equals(expectedReportAddr);
+
+    let signerBound = false;
+    if (bindsAddress) {
+      try {
+        const bindHash = sha256(Buffer.concat([Buffer.from(BIND_PREFIX), nonceBytes]));
+        const recovered = recoverAddress(response.session_sig, bindHash);
+        signerBound = recovered === addr;
+      } catch {
+        signerBound = false;
+      }
+    }
+    if (!signerBound) {
+      return fail(AttestationFailureReason.SignerMismatch, {
+        nonceEchoed: true,
+        signerBound: false,
+      });
+    }
+
+    const flags = { nonceEchoed: true, signerBound: true };
+
+    // --- Step 3: Intel signature + TCB (T1) -------------------------------
+    let tcb: AttestationResult["tcb"];
+    const tdxVersion = response.info.tcb_info?.tdx_version;
+    try {
+      const qv = await deps.verifyQuote(Uint8Array.from(quoteBytes));
+      tcb = { tdxVersion, status: qv.status };
+      if (!tcbPolicy.includes(qv.status)) {
+        return fail(AttestationFailureReason.TcbOutdated, flags, { tcb });
+      }
+      if (qv.status !== "UpToDate") {
+        deps.logger?.(
+          `[attestation] accepting relaxed TCB status "${qv.status}" per policy` +
+            (qv.advisoryIds?.length ? ` (advisories: ${qv.advisoryIds.join(", ")})` : ""),
+        );
+      }
+    } catch (err) {
+      return fail(AttestationFailureReason.BadSignature, flags, {
+        tcb: { tdxVersion },
+        reason: `${AttestationFailureReason.BadSignature}: ${(err as Error).message}`,
+      });
+    }
+
+    // --- Step 4: hardware policy ------------------------------------------
+    const tdAttributes = slice(OFF.tdAttributes);
+    if ((tdAttributes[0] & 0x01) !== 0) {
+      return fail(AttestationFailureReason.DebugMode, flags, { tcb });
+    }
+    if (!isAllZero(slice(OFF.mrOwner)) || !isAllZero(slice(OFF.mrOwnerConfig))) {
+      return fail(AttestationFailureReason.MrOwnerNonZero, flags, { tcb });
+    }
+    if (
+      hwPolicy.allowedTdAttributes &&
+      hex(tdAttributes) !== norm(hwPolicy.allowedTdAttributes)
+    ) {
+      return fail(AttestationFailureReason.HardwarePolicy, flags, { tcb });
+    }
+    if (hwPolicy.allowedXfam && hex(slice(OFF.xfam)) !== norm(hwPolicy.allowedXfam)) {
+      return fail(AttestationFailureReason.HardwarePolicy, flags, { tcb });
+    }
+
+    // --- Step 5: RTMR3 replay (Decision B) --------------------------------
+    let events: EventLogEntry[];
+    try {
+      events = parseEventLog(response.event_log);
+    } catch {
+      return fail(AttestationFailureReason.EventLogMismatch, flags, { tcb });
+    }
+    const replayed = replayRtmr(events, RTMR_INDEX);
+    if (!replayed.equals(slice(OFF.rtmr3))) {
+      return fail(AttestationFailureReason.EventLogMismatch, flags, { tcb });
+    }
+    // We read app_id / key_provider from the event *payload*. Because the replay
+    // above re-derives each RTMR3 digest from (event_type ‖ event ‖ payload) and
+    // matches it to the Intel-signed RTMR3, the payload is now cryptographically
+    // bound: a forged app-id / key-provider would change its digest and fail the
+    // replay. (The primary identity — compose_hash, image_digest, MRTD — is also
+    // bound through the hardware mr_config / mr_td registers in steps 6–7.)
+    let appId: string | undefined;
+    let keyProvider: string | undefined;
+    for (const e of events) {
+      if (Number(e.imr) !== RTMR_INDEX) continue;
+      if (e.event === "app-id" && e.event_payload) appId = norm(e.event_payload);
+      if (e.event === "key-provider" && e.event_payload) keyProvider = norm(e.event_payload);
+    }
+    measurements.appId = appId;
+    measurements.keyProvider = keyProvider;
+    measurements.mrtd = hex(mrTd);
+
+    // --- Step 6: compose-hash recompute -----------------------------------
+    const composeHash = hex(sha256(Buffer.from(response.info.app_compose)));
+    measurements.composeHash = composeHash;
+    const mrConfigPrefix = "01" + composeHash;
+    if (
+      composeHash !== norm(response.info.compose_hash) ||
+      !hex(mrConfig).startsWith(mrConfigPrefix)
+    ) {
+      return fail(AttestationFailureReason.ComposeHashMismatch, flags, { tcb });
+    }
+
+    const imageDigests = new Set(
+      [...response.info.app_compose.matchAll(/@sha256:([0-9a-f]{64})/gi)].map((m) =>
+        m[1].toLowerCase(),
+      ),
+    );
+    measurements.imageDigest = imageDigests.values().next().value;
+
+    // --- Step 7: pinned-identity match (T2, Decision G) -------------------
+    const matched = expected.find(
+      (set) =>
+        appId !== undefined &&
+        appId === norm(set.appId) &&
+        composeHash === norm(set.composeHash) &&
+        imageDigests.has(norm(set.imageDigest)) &&
+        hex(mrTd) === norm(set.mrtd) &&
+        (set.keyProvider === undefined || keyProvider === norm(set.keyProvider)),
+    );
+    if (!matched) {
+      return fail(AttestationFailureReason.MeasurementMismatch, flags, { tcb });
+    }
+    measurements.imageDigest = norm(matched.imageDigest);
+
+    // --- Verified ---------------------------------------------------------
+    const now = (deps.now ?? (() => new Date()))();
+    return {
+      status: AttestationStatus.Verified,
+      verifiedAt: now.toISOString(),
+      measurements,
+      tcb,
+      expected: pinToExpected(matched),
+      nonceEchoed: true,
+      signerBound: true,
+      quoteFingerprint: hex(sha256(quoteBytes)).slice(0, 16),
+    };
+  } catch (err) {
+    // Defensive: the verifier must never throw uncaught (PRD edge case).
+    return {
+      status: AttestationStatus.Failed,
+      verifiedAt: null,
+      reason: `${AttestationFailureReason.VerifierError}: ${(err as Error).message}`,
+      measurements,
+      expected: pinToExpected(expected[0]),
+      nonceEchoed: false,
+      signerBound: false,
+    };
+  }
+}
