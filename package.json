@@ -1,0 +1,43 @@
+{
+  "name": "@confidentialcrabcomputing/attestation-schema",
+  "version": "0.1.0",
+  "description": "Shared trust core for Wisp attestation: the expected-pins document schema and Ed25519 signed-envelope verification, consumed by wisp-agent (verifier) and wisp-proxy (signer).",
+  "license": "UNLICENSED",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "pnpm build && pnpm test"
+  },
+  "dependencies": {
+    "zod": "^4"
+  },
+  "devDependencies": {
+    "@types/node": "^25.2.3",
+    "typescript": "^5.9.3",
+    "vitest": "^4.0.18"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ConfidentialCrabComputing/wisp-attestation-schema.git"
+  },
+  "packageManager": "pnpm@10.18.2",
+  "engines": {
+    "node": ">=20"
+  }
+}
