@@ -1,4 +1,4 @@
-# @confidentialcrabcomputing/attestation-schema
+# Attestation-schema
 
 The shared **trust core** for Wisp attestation: the expected-pins **document
 schema** and the Ed25519 **signed-envelope** verification. Published once and
