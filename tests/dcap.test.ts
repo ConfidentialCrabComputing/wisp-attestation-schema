@@ -165,6 +165,65 @@ describe("makeCollateralVerifier", () => {
     expect(String(err)).not.toContain("undefined");
   });
 
+  it("tags a collateral that will not serialize, rather than letting it read as a bad signature", async () => {
+    // serde_wasm_bindgen hands back a BigInt for a u64 field, and JSON.stringify
+    // throws on one — collateral handling, not cryptography.
+    const js_verify = vi.fn(() => ({ status: "UpToDate" }));
+    const qvl: DcapQvlWithCollateral = {
+      js_get_collateral: async () => ({ fmspc: "00906ed50000", tcb_evaluation: 17n }),
+      js_verify,
+    };
+
+    const rejection = makeCollateralVerifier(qvl, PCCS)(quote);
+    await expect(rejection).rejects.toSatisfy(isCollateralFetchError);
+    await expect(rejection).rejects.toMatchObject({ host: "pccs.example" });
+    expect(js_verify).not.toHaveBeenCalled();
+  });
+
+  it("tags a collateral JSON.stringify answers `undefined` for", async () => {
+    const qvl: DcapQvlWithCollateral = {
+      js_get_collateral: async () => undefined,
+      js_verify: () => ({ status: "UpToDate" }),
+    };
+
+    const rejection = makeCollateralVerifier(qvl, PCCS)(quote);
+    await expect(rejection).rejects.toSatisfy(isCollateralFetchError);
+    await expect(rejection).rejects.toThrow("not JSON-serializable");
+  });
+
+  it("does not retry the fetch when only the serialization fails", async () => {
+    const js_get_collateral = vi
+      .fn<DcapQvlWithCollateral["js_get_collateral"]>()
+      .mockResolvedValue({ tcb_evaluation: 17n });
+    const qvl: DcapQvlWithCollateral = {
+      js_get_collateral,
+      js_verify: () => ({ status: "UpToDate" }),
+    };
+
+    await expect(makeCollateralVerifier(qvl, PCCS)(quote)).rejects.toSatisfy(
+      isCollateralFetchError,
+    );
+    expect(js_get_collateral).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes a collateral that is already a JSON string through untouched", async () => {
+    const collateralJson = JSON.stringify({ fmspc: "00906ed50000" });
+    const js_verify = vi.fn(() => ({ status: "UpToDate", advisory_ids: [] }));
+    const qvl: DcapQvlWithCollateral = {
+      js_get_collateral: async () => collateralJson,
+      js_verify,
+    };
+
+    const now = () => new Date("2026-06-02T00:00:00Z");
+    await makeCollateralVerifier(qvl, PCCS, now)(quote);
+
+    expect(js_verify).toHaveBeenCalledWith(
+      quote,
+      collateralJson,
+      BigInt(Math.floor(new Date("2026-06-02T00:00:00Z").getTime() / 1000)),
+    );
+  });
+
   it("leaves a throw from the quote check itself untagged", async () => {
     const qvl: DcapQvlWithCollateral = {
       js_get_collateral: async () => ({ fmspc: "00906ed50000" }),

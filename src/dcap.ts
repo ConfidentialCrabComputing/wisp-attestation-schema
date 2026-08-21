@@ -9,9 +9,10 @@
  * and stays free of I/O; {@link makeCollateralVerifier} is the wiring that
  * fetches it.
  *
- * Both failures travel the single {@link QuoteVerifyFn} channel, so the fetch
- * failure is tagged as a {@link CollateralFetchError} on the way out: only a
- * throw from `js_verify` itself is a cryptographic verdict.
+ * Both failures travel the single {@link QuoteVerifyFn} channel, so everything
+ * the collateral costs — the fetch and the serialization that hands it to
+ * `js_verify` — is tagged as a {@link CollateralFetchError} on the way out: only
+ * a throw from `js_verify` itself is a cryptographic verdict.
  */
 
 import { CollateralFetchError, isCollateralFetchError } from "./errors.js";
@@ -79,31 +80,27 @@ export function makeCollateralVerifier(
   now: () => Date = () => new Date(),
 ): QuoteVerifyFn {
   return async (rawQuote: Uint8Array): Promise<QuoteVerification> => {
-    const collateral = await fetchCollateral(qvl, pccsUrl, rawQuote);
-    // `js_get_collateral` returns a deserialized object, but `js_verify` requires
-    // the collateral as a JSON string (else it throws "quote_collateral is not a
-    // valid string"). Serialize at the WASM boundary.
-    const collateralJson =
-      typeof collateral === "string" ? collateral : JSON.stringify(collateral);
+    const collateralJson = await fetchCollateralJson(qvl, pccsUrl, rawQuote);
     return makeQuoteVerifier(qvl, collateralJson, now)(rawQuote);
   };
 }
 
 /**
- * Fetch the collateral, surviving one immediate rejection — the observed failure
- * is a dropped packet, which costs nothing to retry. Any rejection leaves as a
- * {@link CollateralFetchError} so the verifier can tell transport from signature.
+ * Fetch the collateral and hand it back in the form `js_verify` takes, surviving
+ * one immediate rejection — the observed failure is a dropped packet, which costs
+ * nothing to retry. Any rejection leaves as a {@link CollateralFetchError} so the
+ * verifier can tell transport from signature.
  *
  * One {@link COLLATERAL_TIMEOUT_MS} budget covers the first attempt and the retry
  * together, so a stalled connection fails the cycle rather than wedging the
  * caller's in-flight slot forever. The budget cannot cancel the work — the
  * wasm-bindgen promise takes no `AbortSignal` — it only stops the wait.
  */
-async function fetchCollateral(
+async function fetchCollateralJson(
   qvl: DcapQvlWithCollateral,
   pccsUrl: string,
   rawQuote: Uint8Array,
-): Promise<unknown> {
+): Promise<string> {
   const host = pccsHost(pccsUrl);
   let expired = false;
   let expiry: ReturnType<typeof setTimeout> | undefined;
@@ -128,15 +125,43 @@ async function fetchCollateral(
   };
 
   try {
+    let collateral: unknown;
     try {
-      return await attempt();
+      collateral = await attempt();
     } catch (err) {
       // The retry runs only if budget remains.
       if (expired) throw err;
-      return await attempt();
+      collateral = await attempt();
     }
+    // Serialized here, not at the call site: a serialization failure is
+    // collateral handling, and outside this tagged region it would reach the
+    // verifier untagged and be read as a cryptographic verdict. It is not
+    // retried — the same object fails the same way.
+    return toCollateralJson(collateral, host);
   } finally {
     clearTimeout(expiry);
+  }
+}
+
+/**
+ * `js_get_collateral` returns a deserialized object, but `js_verify` requires the
+ * collateral as a JSON string (else it throws "quote_collateral is not a valid
+ * string"). Serialize at the WASM boundary.
+ *
+ * `JSON.stringify` is not total over what comes back: serde_wasm_bindgen maps a
+ * `u64` field to a `BigInt`, which it throws on, and it answers `undefined` for a
+ * value that is not JSON at all. Both leave as {@link CollateralFetchError}.
+ */
+function toCollateralJson(collateral: unknown, host: string): string {
+  if (typeof collateral === "string") return collateral;
+  try {
+    const json = JSON.stringify(collateral);
+    if (typeof json !== "string") {
+      throw new Error(`collateral is not JSON-serializable (${typeof collateral})`);
+    }
+    return json;
+  } catch (err) {
+    throw new CollateralFetchError(host, err);
   }
 }
 
