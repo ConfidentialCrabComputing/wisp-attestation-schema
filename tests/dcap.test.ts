@@ -2,6 +2,8 @@ import { describe, it, expect, vi } from "vitest";
 import {
   makeQuoteVerifier,
   makeCollateralVerifier,
+  isCollateralFetchError,
+  COLLATERAL_TIMEOUT_MS,
   type DcapQvl,
   type DcapQvlWithCollateral,
 } from "../src/index.js";
@@ -71,15 +73,108 @@ describe("makeCollateralVerifier", () => {
     expect(result).toEqual({ status: "UpToDate", advisoryIds: [] });
   });
 
-  it("propagates a collateral-fetch failure", async () => {
+  it("wraps a collateral-fetch failure in a CollateralFetchError naming the host", async () => {
     const qvl: DcapQvlWithCollateral = {
       js_get_collateral: async () => {
         throw new Error("pccs 503");
       },
       js_verify: () => ({ status: "UpToDate" }),
     };
-    await expect(
-      makeCollateralVerifier(qvl, PCCS)(quote),
-    ).rejects.toThrow("pccs 503");
+
+    const rejection = makeCollateralVerifier(qvl, PCCS)(quote);
+    await expect(rejection).rejects.toSatisfy(isCollateralFetchError);
+    await expect(rejection).rejects.toMatchObject({ host: "pccs.example" });
+    await expect(rejection).rejects.toThrow("pccs 503");
+  });
+
+  it("retries a rejecting collateral fetch once, then verifies normally", async () => {
+    const js_get_collateral = vi
+      .fn<DcapQvlWithCollateral["js_get_collateral"]>()
+      .mockRejectedValueOnce(new Error("connection reset"))
+      .mockResolvedValueOnce({ fmspc: "00906ed50000" });
+    const qvl: DcapQvlWithCollateral = {
+      js_get_collateral,
+      js_verify: () => ({ status: "UpToDate", advisory_ids: [] }),
+    };
+
+    const result = await makeCollateralVerifier(qvl, PCCS)(quote);
+
+    expect(result).toEqual({ status: "UpToDate", advisoryIds: [] });
+    expect(js_get_collateral).toHaveBeenCalledTimes(2);
+  });
+
+  it("gives up after one retry, reporting the last cause", async () => {
+    const js_get_collateral = vi
+      .fn<DcapQvlWithCollateral["js_get_collateral"]>()
+      .mockRejectedValueOnce(new Error("connection reset"))
+      .mockRejectedValueOnce(new Error("pccs 503"));
+    const qvl: DcapQvlWithCollateral = {
+      js_get_collateral,
+      js_verify: () => ({ status: "UpToDate" }),
+    };
+
+    await expect(makeCollateralVerifier(qvl, PCCS)(quote)).rejects.toThrow("pccs 503");
+    expect(js_get_collateral).toHaveBeenCalledTimes(2);
+  });
+
+  it("fails at the shared budget when the fetch never settles, and does not retry", async () => {
+    vi.useFakeTimers();
+    try {
+      const js_get_collateral = vi
+        .fn<DcapQvlWithCollateral["js_get_collateral"]>()
+        .mockImplementation(() => new Promise<never>(() => {}));
+      const qvl: DcapQvlWithCollateral = {
+        js_get_collateral,
+        js_verify: () => ({ status: "UpToDate" }),
+      };
+
+      const settled = makeCollateralVerifier(qvl, PCCS)(quote).then(
+        () => null,
+        (err: unknown) => err,
+      );
+      await vi.advanceTimersByTimeAsync(COLLATERAL_TIMEOUT_MS);
+      const err = await settled;
+
+      expect(isCollateralFetchError(err)).toBe(true);
+      expect(String(err)).toContain(`${COLLATERAL_TIMEOUT_MS}ms`);
+      // The budget covers the first attempt and the retry together, so a stall
+      // spends it whole — there is nothing left to retry with.
+      expect(js_get_collateral).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("names a cause when the fetch rejects with a JsValue rather than an Error", async () => {
+    // wasm-bindgen rejects with a JsValue, so `err.message` is undefined — the
+    // shape that produced `bad_signature: undefined` in the field.
+    const js_get_collateral = vi
+      .fn<DcapQvlWithCollateral["js_get_collateral"]>()
+      .mockRejectedValue({ code: 503, detail: "pccs down" });
+    const qvl: DcapQvlWithCollateral = {
+      js_get_collateral,
+      js_verify: () => ({ status: "UpToDate" }),
+    };
+
+    const err = await makeCollateralVerifier(qvl, PCCS)(quote).then(
+      () => null,
+      (e: unknown) => e,
+    );
+
+    expect(String(err)).toContain("503");
+    expect(String(err)).not.toContain("undefined");
+  });
+
+  it("leaves a throw from the quote check itself untagged", async () => {
+    const qvl: DcapQvlWithCollateral = {
+      js_get_collateral: async () => ({ fmspc: "00906ed50000" }),
+      js_verify: () => {
+        throw new Error("signature invalid");
+      },
+    };
+
+    const rejection = makeCollateralVerifier(qvl, PCCS)(quote);
+    await expect(rejection).rejects.toThrow("signature invalid");
+    await expect(rejection).rejects.not.toSatisfy(isCollateralFetchError);
   });
 });

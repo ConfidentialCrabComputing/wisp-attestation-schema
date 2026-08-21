@@ -5,15 +5,23 @@
  * `dcap-qvl`'s `js_verify(quote, collateral, now)` performs the Intel signature
  * check and returns the TCB status offline — but it needs *collateral* (the
  * Intel PCS certificate chain / TCB info) which is fetched over the network via
- * `js_get_collateral`. That network fetch is the caller's job (the attestor,
- * §B3): keeping it out of here leaves both this adapter and the verifier free of
- * I/O and unit-testable.
+ * `js_get_collateral`. {@link makeQuoteVerifier} takes that collateral as given
+ * and stays free of I/O; {@link makeCollateralVerifier} is the wiring that
+ * fetches it.
  *
- * `js_verify` throws when the quote's signature is invalid — which is exactly
- * the contract {@link QuoteVerifyFn} requires (throw ⇒ `bad_signature`).
+ * Both failures travel the single {@link QuoteVerifyFn} channel, so the fetch
+ * failure is tagged as a {@link CollateralFetchError} on the way out: only a
+ * throw from `js_verify` itself is a cryptographic verdict.
  */
 
+import { CollateralFetchError, isCollateralFetchError } from "./errors.js";
 import type { QuoteVerifyFn, QuoteVerification } from "./verifier.js";
+
+/**
+ * How long one verifier call may spend fetching Intel collateral, across the
+ * first attempt and the retry together.
+ */
+export const COLLATERAL_TIMEOUT_MS = 12_000;
 
 /** Minimal surface of the `dcap-qvl` WASM module we depend on. */
 export interface DcapQvl {
@@ -59,8 +67,11 @@ export function makeQuoteVerifier(
 /**
  * Build a {@link QuoteVerifyFn} that fetches the Intel collateral for *this*
  * quote (the FMSPC-specific PCS cert chain + TCB info is implied by the quote)
- * and then verifies offline. Per-quote because the collateral is quote-specific;
- * the network fetch is the attestor's job (§B3), kept out of the pure verifier.
+ * and then verifies offline. Per-quote because the collateral is quote-specific.
+ *
+ * The fetch stays *inside* the verifier so the caller's cheap→expensive ordering
+ * holds: a replayed nonce or an unbound signer is rejected before any PCCS
+ * round-trip is paid for.
  */
 export function makeCollateralVerifier(
   qvl: DcapQvlWithCollateral,
@@ -68,7 +79,7 @@ export function makeCollateralVerifier(
   now: () => Date = () => new Date(),
 ): QuoteVerifyFn {
   return async (rawQuote: Uint8Array): Promise<QuoteVerification> => {
-    const collateral = await qvl.js_get_collateral(pccsUrl, rawQuote);
+    const collateral = await fetchCollateral(qvl, pccsUrl, rawQuote);
     // `js_get_collateral` returns a deserialized object, but `js_verify` requires
     // the collateral as a JSON string (else it throws "quote_collateral is not a
     // valid string"). Serialize at the WASM boundary.
@@ -76,4 +87,67 @@ export function makeCollateralVerifier(
       typeof collateral === "string" ? collateral : JSON.stringify(collateral);
     return makeQuoteVerifier(qvl, collateralJson, now)(rawQuote);
   };
+}
+
+/**
+ * Fetch the collateral, surviving one immediate rejection — the observed failure
+ * is a dropped packet, which costs nothing to retry. Any rejection leaves as a
+ * {@link CollateralFetchError} so the verifier can tell transport from signature.
+ *
+ * One {@link COLLATERAL_TIMEOUT_MS} budget covers the first attempt and the retry
+ * together, so a stalled connection fails the cycle rather than wedging the
+ * caller's in-flight slot forever. The budget cannot cancel the work — the
+ * wasm-bindgen promise takes no `AbortSignal` — it only stops the wait.
+ */
+async function fetchCollateral(
+  qvl: DcapQvlWithCollateral,
+  pccsUrl: string,
+  rawQuote: Uint8Array,
+): Promise<unknown> {
+  const host = pccsHost(pccsUrl);
+  let expired = false;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+  const budget = new Promise<never>((_, reject) => {
+    expiry = setTimeout(() => {
+      expired = true;
+      reject(
+        new CollateralFetchError(
+          host,
+          new Error(`timed out after ${COLLATERAL_TIMEOUT_MS}ms`),
+        ),
+      );
+    }, COLLATERAL_TIMEOUT_MS);
+  });
+
+  const attempt = async (): Promise<unknown> => {
+    try {
+      return await Promise.race([qvl.js_get_collateral(pccsUrl, rawQuote), budget]);
+    } catch (err) {
+      throw isCollateralFetchError(err) ? err : new CollateralFetchError(host, err);
+    }
+  };
+
+  try {
+    try {
+      return await attempt();
+    } catch (err) {
+      // The retry runs only if budget remains.
+      if (expired) throw err;
+      return await attempt();
+    }
+  } finally {
+    clearTimeout(expiry);
+  }
+}
+
+/**
+ * The host a support engineer needs to tell a PCCS outage from a proxy one.
+ * Falls back to the configured string when it is not a parseable URL.
+ */
+function pccsHost(pccsUrl: string): string {
+  try {
+    return new URL(pccsUrl).hostname;
+  } catch {
+    return pccsUrl;
+  }
 }

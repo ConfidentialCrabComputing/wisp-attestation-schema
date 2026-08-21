@@ -22,6 +22,7 @@
  */
 
 import { createHash } from "node:crypto";
+import { describeError, isCollateralFetchError } from "./errors.js";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 
@@ -40,7 +41,13 @@ export enum AttestationStatus {
   Pending = "pending",
 }
 
-/** Specific failure causes so the desktop UI can explain which check failed. */
+/**
+ * Specific failure causes so the desktop UI can explain which check failed.
+ *
+ * This is the vocabulary of {@link AttestationResult.failureReason}, not of this
+ * verifier's control flow: {@link AttestationFailureReason.Unreachable} is stamped
+ * by the agent's own transport path and is never produced here.
+ */
 export enum AttestationFailureReason {
   MalformedQuote = "malformed_quote",
   NonceMismatch = "nonce_mismatch",
@@ -54,6 +61,10 @@ export enum AttestationFailureReason {
   ComposeHashMismatch = "compose_hash_mismatch",
   MeasurementMismatch = "measurement_mismatch",
   VerifierError = "verifier_error",
+  /** the Intel collateral could not be fetched — transport, not cryptography. */
+  CollateralUnavailable = "collateral_unavailable",
+  /** the proxy's `/attestation` could not be reached; stamped by the agent. */
+  Unreachable = "attestation_unreachable",
 }
 
 export interface AttestationResult {
@@ -62,6 +73,12 @@ export interface AttestationResult {
   verifiedAt: string | null;
   /** present when `Failed`/`Unavailable`. */
   reason?: string;
+  /**
+   * The typed discriminant callers branch on; {@link reason} stays the sentence
+   * a human reads. A `Failed` result carrying no `failureReason` is not
+   * transient — anything unclassified blocks.
+   */
+  failureReason?: AttestationFailureReason;
   /** identity actually observed (display + audit). */
   measurements: {
     appId?: string;
@@ -355,6 +372,7 @@ export async function verifyAttestation(
     status: AttestationStatus.Failed,
     verifiedAt: null,
     reason,
+    failureReason: reason,
     measurements,
     expected: pinToExpected(expected[0]),
     nonceEchoed: flags.nonceEchoed,
@@ -429,9 +447,17 @@ export async function verifyAttestation(
         );
       }
     } catch (err) {
+      // The collateral fetch and the signature check share this one channel; only
+      // a throw from the check itself is a cryptographic verdict.
+      if (isCollateralFetchError(err)) {
+        return fail(AttestationFailureReason.CollateralUnavailable, flags, {
+          tcb: { tdxVersion },
+          reason: `${AttestationFailureReason.Unreachable}: ${describeError(err)}`,
+        });
+      }
       return fail(AttestationFailureReason.BadSignature, flags, {
         tcb: { tdxVersion },
-        reason: `${AttestationFailureReason.BadSignature}: ${(err as Error).message}`,
+        reason: `${AttestationFailureReason.BadSignature}: ${describeError(err)}`,
       });
     }
 
@@ -531,7 +557,8 @@ export async function verifyAttestation(
     return {
       status: AttestationStatus.Failed,
       verifiedAt: null,
-      reason: `${AttestationFailureReason.VerifierError}: ${(err as Error).message}`,
+      reason: `${AttestationFailureReason.VerifierError}: ${describeError(err)}`,
+      failureReason: AttestationFailureReason.VerifierError,
       measurements,
       expected: pinToExpected(expected[0]),
       nonceEchoed: false,
