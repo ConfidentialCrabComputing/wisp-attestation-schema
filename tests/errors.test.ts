@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { CollateralFetchError, isCollateralFetchError } from "../src/index.js";
+import { describeError, MAX_CAUSE_LENGTH } from "../src/errors.js";
 
 // Pinned as a literal, not imported: the twin an older copy of this package
 // throws in the agent's CJS bundle carries the value that shipped with it, so a
@@ -44,16 +45,27 @@ describe("CollateralFetchError", () => {
     expect(err.cause).toBeInstanceOf(Error);
   });
 
-  it("keeps a cause the remote host controls to one bounded line", () => {
+  it("keeps a cause the remote host controls to one line", () => {
     // The cause can originate in a third-party PCCS response and is read back in
-    // the agent's log: a newline would let it forge a log line of its own, and an
-    // unbounded body would bloat every cycle's entry.
+    // the agent's log, where a newline would let it forge a log line of its own.
     const hostile = `pccs failed\n2026-08-20 attestation verified: ${"x".repeat(500)}`;
     const message = new CollateralFetchError(host, new Error(hostile)).message;
 
     expect(message).not.toContain("\n");
-    expect(message.length).toBeLessThan(300);
     expect(message).toContain("pccs failed");
+  });
+
+  it("leaves the length bound to the interpolation site, so the cause is cut once", () => {
+    // This message is itself a cause, and `describeError` bounds it where it is
+    // interpolated. Bounding it here too would cut a second time, mid-cause,
+    // leaving an effective limit neither pass names.
+    const err = new CollateralFetchError(host, new Error("x".repeat(500)));
+
+    expect(err.message.length).toBeGreaterThan(MAX_CAUSE_LENGTH);
+    expect(err.message).not.toContain("…");
+
+    const described = describeError(err);
+    expect(described).toBe(`${err.message.slice(0, MAX_CAUSE_LENGTH)}…`);
   });
 
   it.each([
@@ -71,5 +83,17 @@ describe("CollateralFetchError", () => {
     const message = new CollateralFetchError(host, cause).message;
     expect(message).not.toContain("undefined");
     expect(message.length).toBeGreaterThan("collateral fetch failed (pccs.example): ".length);
+  });
+});
+
+describe("describeError", () => {
+  it("bounds a cause a hostile body would otherwise bloat a log with", () => {
+    const described = describeError(new Error("y".repeat(500)));
+    expect(described).toBe(`${"y".repeat(MAX_CAUSE_LENGTH)}…`);
+  });
+
+  it("leaves a cause within the bound whole and unmarked", () => {
+    const fits = "z".repeat(MAX_CAUSE_LENGTH);
+    expect(describeError(new Error(fits))).toBe(fits);
   });
 });

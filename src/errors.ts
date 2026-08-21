@@ -21,7 +21,9 @@ export class CollateralFetchError extends Error {
   readonly host: string;
 
   constructor(host: string, cause: unknown) {
-    super(`collateral fetch failed (${host}): ${describeError(cause)}`, { cause });
+    // Unbounded on purpose: this message is itself a cause, and the single length
+    // bound is applied where it is interpolated (see {@link describeError}).
+    super(`collateral fetch failed (${host}): ${oneLine(rawDescription(cause))}`, { cause });
     this.name = "CollateralFetchError";
     this.host = host;
   }
@@ -40,18 +42,15 @@ export function isCollateralFetchError(err: unknown): err is CollateralFetchErro
 const NO_CAUSE = "no cause reported";
 
 /** Enough to name a cause; short enough that a hostile body cannot bloat a log. */
-const MAX_CAUSE_LENGTH = 200;
+export const MAX_CAUSE_LENGTH = 200;
 
 /**
  * A cause can originate in a third-party PCCS response and is read back as one
  * line of the agent's log, so it never carries a line break of its own.
  */
-function oneBoundedLine(text: string): string {
+function oneLine(text: string): string {
   const collapsed = text.replace(/\s+/g, " ").trim();
-  if (collapsed === "") return NO_CAUSE;
-  return collapsed.length > MAX_CAUSE_LENGTH
-    ? `${collapsed.slice(0, MAX_CAUSE_LENGTH)}…`
-    : collapsed;
+  return collapsed === "" ? NO_CAUSE : collapsed;
 }
 
 /**
@@ -60,9 +59,17 @@ function oneBoundedLine(text: string): string {
  * `dcap-qvl` rejects with a wasm-bindgen `JsValue`, not an `Error`, and reading
  * `.message` off one is what produced the `bad_signature: undefined` a support
  * engineer could do nothing with. The result always names something.
+ *
+ * This is also the *only* place a cause is cut to {@link MAX_CAUSE_LENGTH}: a
+ * cause that was already bounded when its error was built — a
+ * {@link CollateralFetchError} wrapping a PCCS body — would be cut a second time
+ * here, mid-cause, leaving an effective limit neither pass names.
  */
 export function describeError(err: unknown): string {
-  return oneBoundedLine(rawDescription(err));
+  const described = oneLine(rawDescription(err));
+  return described.length > MAX_CAUSE_LENGTH
+    ? `${described.slice(0, MAX_CAUSE_LENGTH)}…`
+    : described;
 }
 
 function rawDescription(err: unknown): string {
