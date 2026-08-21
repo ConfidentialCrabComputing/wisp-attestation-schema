@@ -20,9 +20,22 @@ import type { QuoteVerifyFn, QuoteVerification } from "./verifier.js";
 
 /**
  * How long one verifier call may spend fetching Intel collateral, across the
- * first attempt and the retry together.
+ * first attempt, the pause, and the retry together.
  */
 export const COLLATERAL_TIMEOUT_MS = 12_000;
+
+/**
+ * How long to wait before retrying a refused collateral fetch: at least this,
+ * at most twice it.
+ *
+ * The floor keeps a verifier from hitting a host that just refused twice in the
+ * same instant; the jitter above it is what matters during a PCCS outage, when
+ * every client is failing off the same event and a *fixed* delay would only move
+ * the synchronized second wave rather than break it up. The window is small
+ * against {@link COLLATERAL_TIMEOUT_MS} — a dropped packet, the failure this
+ * retry is for, still recovers well inside the budget.
+ */
+export const COLLATERAL_RETRY_DELAY_MS = 250;
 
 /** Minimal surface of the `dcap-qvl` WASM module we depend on. */
 export interface DcapQvl {
@@ -87,14 +100,18 @@ export function makeCollateralVerifier(
 
 /**
  * Fetch the collateral and hand it back in the form `js_verify` takes, surviving
- * one immediate rejection — the observed failure is a dropped packet, which costs
- * nothing to retry. Any rejection leaves as a {@link CollateralFetchError} so the
+ * one rejection — the observed failure is a dropped packet, which costs nothing
+ * to retry. Any rejection leaves as a {@link CollateralFetchError} so the
  * verifier can tell transport from signature.
  *
- * One {@link COLLATERAL_TIMEOUT_MS} budget covers the first attempt and the retry
- * together, so a stalled connection fails the cycle rather than wedging the
- * caller's in-flight slot forever. The budget cannot cancel the work — the
- * wasm-bindgen promise takes no `AbortSignal` — it only stops the wait.
+ * The retry waits {@link COLLATERAL_RETRY_DELAY_MS} first, so a PCCS that is
+ * refusing rather than dropping packets does not take every client's second
+ * request in the same instant as its first.
+ *
+ * One {@link COLLATERAL_TIMEOUT_MS} budget covers the first attempt, the pause,
+ * and the retry together, so a stalled connection fails the cycle rather than
+ * wedging the caller's in-flight slot forever. The budget cannot cancel the work
+ * — the wasm-bindgen promise takes no `AbortSignal` — it only stops the wait.
  */
 async function fetchCollateralJson(
   qvl: DcapQvlWithCollateral,
@@ -124,6 +141,23 @@ async function fetchCollateralJson(
     }
   };
 
+  // Waiting spends the same budget the fetch does, so the pause races it too and
+  // a budget that runs out mid-pause fails here rather than buying an attempt
+  // that has no time left to answer in.
+  const pause = async (): Promise<void> => {
+    let nap: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          nap = setTimeout(resolve, retryDelayMs());
+        }),
+        budget,
+      ]);
+    } finally {
+      clearTimeout(nap);
+    }
+  };
+
   try {
     let collateral: unknown;
     try {
@@ -131,6 +165,7 @@ async function fetchCollateralJson(
     } catch (err) {
       // The retry runs only if budget remains.
       if (expired) throw err;
+      await pause();
       collateral = await attempt();
     }
     // Serialized here, not at the call site: a serialization failure is
@@ -141,6 +176,15 @@ async function fetchCollateralJson(
   } finally {
     clearTimeout(expiry);
   }
+}
+
+/**
+ * A delay drawn uniformly from `[COLLATERAL_RETRY_DELAY_MS, 2 ×
+ * COLLATERAL_RETRY_DELAY_MS)`, so that clients failing off one PCCS event
+ * retry across a window instead of together.
+ */
+function retryDelayMs(): number {
+  return COLLATERAL_RETRY_DELAY_MS * (1 + Math.random());
 }
 
 /**

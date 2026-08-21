@@ -4,6 +4,7 @@ import {
   makeCollateralVerifier,
   isCollateralFetchError,
   COLLATERAL_TIMEOUT_MS,
+  COLLATERAL_RETRY_DELAY_MS,
   type DcapQvl,
   type DcapQvlWithCollateral,
 } from "../src/index.js";
@@ -88,33 +89,124 @@ describe("makeCollateralVerifier", () => {
   });
 
   it("retries a rejecting collateral fetch once, then verifies normally", async () => {
-    const js_get_collateral = vi
-      .fn<DcapQvlWithCollateral["js_get_collateral"]>()
-      .mockRejectedValueOnce(new Error("connection reset"))
-      .mockResolvedValueOnce({ fmspc: "00906ed50000" });
-    const qvl: DcapQvlWithCollateral = {
-      js_get_collateral,
-      js_verify: () => ({ status: "UpToDate", advisory_ids: [] }),
+    vi.useFakeTimers();
+    try {
+      const js_get_collateral = vi
+        .fn<DcapQvlWithCollateral["js_get_collateral"]>()
+        .mockRejectedValueOnce(new Error("connection reset"))
+        .mockResolvedValueOnce({ fmspc: "00906ed50000" });
+      const qvl: DcapQvlWithCollateral = {
+        js_get_collateral,
+        js_verify: () => ({ status: "UpToDate", advisory_ids: [] }),
+      };
+
+      const settled = makeCollateralVerifier(qvl, PCCS)(quote);
+      // Let the first attempt reject, putting the pause on the clock.
+      await vi.advanceTimersByTimeAsync(0);
+      // A host that just refused does not take the second request in the same
+      // instant as the first.
+      expect(js_get_collateral).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(2 * COLLATERAL_RETRY_DELAY_MS);
+
+      expect(await settled).toEqual({ status: "UpToDate", advisoryIds: [] });
+      expect(js_get_collateral).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("draws the retry delay from a jitter window, not a fixed beat", async () => {
+    // Clients failing off one PCCS event wait different amounts, so the second
+    // wave arrives spread out rather than as another synchronized burst.
+    const retryFiresAt = async (draw: number, delay: number): Promise<void> => {
+      vi.useFakeTimers();
+      const random = vi.spyOn(Math, "random").mockReturnValue(draw);
+      try {
+        const js_get_collateral = vi
+          .fn<DcapQvlWithCollateral["js_get_collateral"]>()
+          .mockRejectedValueOnce(new Error("connection reset"))
+          .mockResolvedValueOnce({ fmspc: "00906ed50000" });
+        const qvl: DcapQvlWithCollateral = {
+          js_get_collateral,
+          js_verify: () => ({ status: "UpToDate", advisory_ids: [] }),
+        };
+
+        const settled = makeCollateralVerifier(qvl, PCCS)(quote);
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(delay - 1);
+        expect(js_get_collateral).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(js_get_collateral).toHaveBeenCalledTimes(2);
+        await settled;
+      } finally {
+        random.mockRestore();
+        vi.useRealTimers();
+      }
     };
 
-    const result = await makeCollateralVerifier(qvl, PCCS)(quote);
-
-    expect(result).toEqual({ status: "UpToDate", advisoryIds: [] });
-    expect(js_get_collateral).toHaveBeenCalledTimes(2);
+    await retryFiresAt(0, COLLATERAL_RETRY_DELAY_MS);
+    await retryFiresAt(0.5, COLLATERAL_RETRY_DELAY_MS * 1.5);
   });
 
   it("gives up after one retry, reporting the last cause", async () => {
-    const js_get_collateral = vi
-      .fn<DcapQvlWithCollateral["js_get_collateral"]>()
-      .mockRejectedValueOnce(new Error("connection reset"))
-      .mockRejectedValueOnce(new Error("pccs 503"));
-    const qvl: DcapQvlWithCollateral = {
-      js_get_collateral,
-      js_verify: () => ({ status: "UpToDate" }),
-    };
+    vi.useFakeTimers();
+    try {
+      const js_get_collateral = vi
+        .fn<DcapQvlWithCollateral["js_get_collateral"]>()
+        .mockRejectedValueOnce(new Error("connection reset"))
+        .mockRejectedValueOnce(new Error("pccs 503"));
+      const qvl: DcapQvlWithCollateral = {
+        js_get_collateral,
+        js_verify: () => ({ status: "UpToDate" }),
+      };
 
-    await expect(makeCollateralVerifier(qvl, PCCS)(quote)).rejects.toThrow("pccs 503");
-    expect(js_get_collateral).toHaveBeenCalledTimes(2);
+      const settled = makeCollateralVerifier(qvl, PCCS)(quote).then(
+        () => null,
+        (err: unknown) => err,
+      );
+      await vi.advanceTimersByTimeAsync(2 * COLLATERAL_RETRY_DELAY_MS);
+
+      expect(String(await settled)).toContain("pccs 503");
+      expect(js_get_collateral).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fails at the budget when it runs out during the retry pause", async () => {
+    vi.useFakeTimers();
+    try {
+      const js_get_collateral = vi
+        .fn<DcapQvlWithCollateral["js_get_collateral"]>()
+        .mockImplementation(
+          () =>
+            new Promise<never>((_, reject) => {
+              setTimeout(
+                () => reject(new Error("connection reset")),
+                COLLATERAL_TIMEOUT_MS - 1,
+              );
+            }),
+        );
+      const qvl: DcapQvlWithCollateral = {
+        js_get_collateral,
+        js_verify: () => ({ status: "UpToDate" }),
+      };
+
+      const settled = makeCollateralVerifier(qvl, PCCS)(quote).then(
+        () => null,
+        (err: unknown) => err,
+      );
+      await vi.advanceTimersByTimeAsync(COLLATERAL_TIMEOUT_MS + 2 * COLLATERAL_RETRY_DELAY_MS);
+      const err = await settled;
+
+      expect(isCollateralFetchError(err)).toBe(true);
+      expect(String(err)).toContain(`${COLLATERAL_TIMEOUT_MS}ms`);
+      // Waiting spends the same budget the fetch does: a pause that outlives it
+      // buys no second attempt.
+      expect(js_get_collateral).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("fails at the shared budget when the fetch never settles, and does not retry", async () => {
