@@ -668,4 +668,25 @@ describe("verifyAttestation", () => {
     await verifyAttestation(f.params, f.deps);
     expect(f.deps.verifyQuote).not.toHaveBeenCalled();
   });
+
+  it("does not fetch collateral for a replayed nonce or an unbound signer", async () => {
+    const replayed = (f: Fixture) => {
+      f.params.nonce = "ff".repeat(32);
+    };
+    const unbound = (f: Fixture) => {
+      f.params.response.session_sig = signBind(secp256k1.utils.randomSecretKey(), f.nonce);
+    };
+    for (const mutate of [replayed, unbound]) {
+      const f = buildFixture();
+      mutate(f);
+      const js_get_collateral = vi.fn<DcapQvlWithCollateral["js_get_collateral"]>();
+      f.deps.verifyQuote = makeCollateralVerifier(
+        { js_get_collateral, js_verify: () => ({ status: "UpToDate" }) },
+        "https://pccs.example/tdx/certification/v4",
+      );
+      const result = await verifyAttestation(f.params, f.deps);
+      expect(result.status).toBe(AttestationStatus.Failed);
+      expect(js_get_collateral).not.toHaveBeenCalled();
+    }
+  });
 });
