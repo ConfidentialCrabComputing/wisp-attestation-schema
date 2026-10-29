@@ -44,12 +44,30 @@ re-serialization between the two, so no canonicalization gap can let a tampered
 document through. A signer must `JSON.parse` only to schema-validate (and to refuse
 an unversioned document), never to re-serialize before signing.
 
-`schemaVersion` (`z.literal(1)`) is the in-band wire contract. A
-backward-incompatible document change bumps this literal **and** this package's
-major version together; both consumer repos upgrade in lockstep. An agent on the
-old major rejects a document carrying a new `schemaVersion` (it fails
-`parseExpectedDocument` → fail-closed), so a mismatch degrades safely to "no new
-pins adopted," never "wrong pins adopted."
+## The `schemaVersion` wire-gate discipline
+
+`schemaVersion` (`z.literal(1)`) is the in-band wire contract — the one field a
+verifier gates on before trusting a document's shape. Two version numbers move
+independently here, and the discipline is about when they move *together*:
+
+- the **package version** tracks the *code* (this repo);
+- **`schemaVersion`** tracks the *on-the-wire document*.
+
+They bump **together only on a backward-incompatible document change**:
+
+- such a change bumps the literal (`z.literal(1) → 2`) **and** this package's
+  **major** in the same release;
+- both consumer repos — the **wisp-proxy** signer and the **wisp-agent** verifier
+  — upgrade to that major **in lockstep**, held by the pinned package version plus
+  the CI lockstep check (not by shared source);
+- an agent still on the old major that receives a document carrying a new
+  `schemaVersion` fails `parseExpectedDocument` → **fail-closed**: the document is
+  rejected, so the mismatch degrades safely to *"no new pins adopted,"* never
+  *"wrong pins adopted."*
+
+A purely additive, backward-compatible change (e.g. a new **optional** field) does
+**not** touch `schemaVersion`; it rides a normal minor/patch of the package. Only
+incompatible changes bump both.
 
 ## Keygen (one-time)
 
