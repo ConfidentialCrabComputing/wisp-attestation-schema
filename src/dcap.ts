@@ -5,15 +5,37 @@
  * `dcap-qvl`'s `js_verify(quote, collateral, now)` performs the Intel signature
  * check and returns the TCB status offline — but it needs *collateral* (the
  * Intel PCS certificate chain / TCB info) which is fetched over the network via
- * `js_get_collateral`. That network fetch is the caller's job (the attestor,
- * §B3): keeping it out of here leaves both this adapter and the verifier free of
- * I/O and unit-testable.
+ * `js_get_collateral`. {@link makeQuoteVerifier} takes that collateral as given
+ * and stays free of I/O; {@link makeCollateralVerifier} is the wiring that
+ * fetches it.
  *
- * `js_verify` throws when the quote's signature is invalid — which is exactly
- * the contract {@link QuoteVerifyFn} requires (throw ⇒ `bad_signature`).
+ * Both failures travel the single {@link QuoteVerifyFn} channel, so everything
+ * the collateral costs — the fetch and the serialization that hands it to
+ * `js_verify` — is tagged as a {@link CollateralFetchError} on the way out: only
+ * a throw from `js_verify` itself is a cryptographic verdict.
  */
 
+import { CollateralFetchError, isCollateralFetchError } from "./errors.js";
 import type { QuoteVerifyFn, QuoteVerification } from "./verifier.js";
+
+/**
+ * How long one verifier call may spend fetching Intel collateral, across the
+ * first attempt, the pause, and the retry together.
+ */
+export const COLLATERAL_TIMEOUT_MS = 12_000;
+
+/**
+ * How long to wait before retrying a refused collateral fetch: at least this,
+ * at most twice it.
+ *
+ * The floor keeps a verifier from hitting a host that just refused twice in the
+ * same instant; the jitter above it is what matters during a PCCS outage, when
+ * every client is failing off the same event and a *fixed* delay would only move
+ * the synchronized second wave rather than break it up. The window is small
+ * against {@link COLLATERAL_TIMEOUT_MS} — a dropped packet, the failure this
+ * retry is for, still recovers well inside the budget.
+ */
+export const COLLATERAL_RETRY_DELAY_MS = 250;
 
 /** Minimal surface of the `dcap-qvl` WASM module we depend on. */
 export interface DcapQvl {
@@ -59,8 +81,11 @@ export function makeQuoteVerifier(
 /**
  * Build a {@link QuoteVerifyFn} that fetches the Intel collateral for *this*
  * quote (the FMSPC-specific PCS cert chain + TCB info is implied by the quote)
- * and then verifies offline. Per-quote because the collateral is quote-specific;
- * the network fetch is the attestor's job (§B3), kept out of the pure verifier.
+ * and then verifies offline. Per-quote because the collateral is quote-specific.
+ *
+ * The fetch stays *inside* the verifier so the caller's cheap→expensive ordering
+ * holds: a replayed nonce or an unbound signer is rejected before any PCCS
+ * round-trip is paid for.
  */
 export function makeCollateralVerifier(
   qvl: DcapQvlWithCollateral,
@@ -68,12 +93,130 @@ export function makeCollateralVerifier(
   now: () => Date = () => new Date(),
 ): QuoteVerifyFn {
   return async (rawQuote: Uint8Array): Promise<QuoteVerification> => {
-    const collateral = await qvl.js_get_collateral(pccsUrl, rawQuote);
-    // `js_get_collateral` returns a deserialized object, but `js_verify` requires
-    // the collateral as a JSON string (else it throws "quote_collateral is not a
-    // valid string"). Serialize at the WASM boundary.
-    const collateralJson =
-      typeof collateral === "string" ? collateral : JSON.stringify(collateral);
+    const collateralJson = await fetchCollateralJson(qvl, pccsUrl, rawQuote);
     return makeQuoteVerifier(qvl, collateralJson, now)(rawQuote);
   };
+}
+
+/**
+ * Fetch the collateral and hand it back in the form `js_verify` takes, surviving
+ * one rejection — the observed failure is a dropped packet, which costs nothing
+ * to retry. Any rejection leaves as a {@link CollateralFetchError} so the
+ * verifier can tell transport from signature.
+ *
+ * The retry waits {@link COLLATERAL_RETRY_DELAY_MS} first, so a PCCS that is
+ * refusing rather than dropping packets does not take every client's second
+ * request in the same instant as its first.
+ *
+ * One {@link COLLATERAL_TIMEOUT_MS} budget covers the first attempt, the pause,
+ * and the retry together, so a stalled connection fails the cycle rather than
+ * wedging the caller's in-flight slot forever. The budget cannot cancel the work
+ * — the wasm-bindgen promise takes no `AbortSignal` — it only stops the wait.
+ */
+async function fetchCollateralJson(
+  qvl: DcapQvlWithCollateral,
+  pccsUrl: string,
+  rawQuote: Uint8Array,
+): Promise<string> {
+  const host = pccsHost(pccsUrl);
+  let expired = false;
+  let expiry: ReturnType<typeof setTimeout> | undefined;
+  const budget = new Promise<never>((_, reject) => {
+    expiry = setTimeout(() => {
+      expired = true;
+      reject(
+        new CollateralFetchError(
+          host,
+          new Error(`timed out after ${COLLATERAL_TIMEOUT_MS}ms`),
+        ),
+      );
+    }, COLLATERAL_TIMEOUT_MS);
+  });
+
+  const attempt = async (): Promise<unknown> => {
+    try {
+      return await Promise.race([qvl.js_get_collateral(pccsUrl, rawQuote), budget]);
+    } catch (err) {
+      throw isCollateralFetchError(err) ? err : new CollateralFetchError(host, err);
+    }
+  };
+
+  // Waiting spends the same budget the fetch does, so the pause races it too and
+  // a budget that runs out mid-pause fails here rather than buying an attempt
+  // that has no time left to answer in.
+  const pause = async (): Promise<void> => {
+    let nap: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        new Promise<void>((resolve) => {
+          nap = setTimeout(resolve, retryDelayMs());
+        }),
+        budget,
+      ]);
+    } finally {
+      clearTimeout(nap);
+    }
+  };
+
+  try {
+    let collateral: unknown;
+    try {
+      collateral = await attempt();
+    } catch (err) {
+      // The retry runs only if budget remains.
+      if (expired) throw err;
+      await pause();
+      collateral = await attempt();
+    }
+    // Serialized here, not at the call site: a serialization failure is
+    // collateral handling, and outside this tagged region it would reach the
+    // verifier untagged and be read as a cryptographic verdict. It is not
+    // retried — the same object fails the same way.
+    return toCollateralJson(collateral, host);
+  } finally {
+    clearTimeout(expiry);
+  }
+}
+
+/**
+ * A delay drawn uniformly from `[COLLATERAL_RETRY_DELAY_MS, 2 ×
+ * COLLATERAL_RETRY_DELAY_MS)`, so that clients failing off one PCCS event
+ * retry across a window instead of together.
+ */
+function retryDelayMs(): number {
+  return COLLATERAL_RETRY_DELAY_MS * (1 + Math.random());
+}
+
+/**
+ * `js_get_collateral` returns a deserialized object, but `js_verify` requires the
+ * collateral as a JSON string (else it throws "quote_collateral is not a valid
+ * string"). Serialize at the WASM boundary.
+ *
+ * `JSON.stringify` is not total over what comes back: serde_wasm_bindgen maps a
+ * `u64` field to a `BigInt`, which it throws on, and it answers `undefined` for a
+ * value that is not JSON at all. Both leave as {@link CollateralFetchError}.
+ */
+function toCollateralJson(collateral: unknown, host: string): string {
+  if (typeof collateral === "string") return collateral;
+  try {
+    const json = JSON.stringify(collateral);
+    if (typeof json !== "string") {
+      throw new Error(`collateral is not JSON-serializable (${typeof collateral})`);
+    }
+    return json;
+  } catch (err) {
+    throw new CollateralFetchError(host, err);
+  }
+}
+
+/**
+ * The host a support engineer needs to tell a PCCS outage from a proxy one.
+ * Falls back to the configured string when it is not a parseable URL.
+ */
+function pccsHost(pccsUrl: string): string {
+  try {
+    return new URL(pccsUrl).hostname;
+  } catch {
+    return pccsUrl;
+  }
 }

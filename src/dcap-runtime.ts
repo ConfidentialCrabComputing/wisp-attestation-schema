@@ -2,7 +2,7 @@
  * Production wiring of the dcap-qvl WASM verifier into a {@link QuoteVerifyFn}
  * (PRD §B3 — "the attestor holds the verifier").
  *
- * This is I/O glue, not unit-tested: it lazily instantiates the `dcap-qvl` WASM
+ * This is I/O glue, tested only for its load-failure path: it lazily instantiates the `dcap-qvl` WASM
  * module on first use (reading the bundled `.wasm` and calling `initSync`, the
  * Node-correct path vs. the web build's default URL fetch) and binds it to
  * {@link makeCollateralVerifier}, which fetches the per-quote Intel collateral.
@@ -17,6 +17,7 @@ import {
   makeCollateralVerifier,
   type DcapQvlWithCollateral,
 } from "./dcap.js";
+import { VerifierLoadError } from "./errors.js";
 import type { QuoteVerifyFn } from "./verifier.js";
 
 let modulePromise: Promise<DcapQvlWithCollateral> | null = null;
@@ -32,7 +33,12 @@ async function loadQvl(): Promise<DcapQvlWithCollateral> {
       // The WASM `.d.ts` types every export as `any`; assert our minimal,
       // checked surface ({@link DcapQvlWithCollateral}) over it.
       return mod as unknown as DcapQvlWithCollateral;
-    })();
+    })().catch((err: unknown) => {
+      // Not cached: a transient failure (EMFILE) must not fail every later
+      // attestation until the process restarts.
+      modulePromise = null;
+      throw new VerifierLoadError(err);
+    });
   }
   return modulePromise;
 }

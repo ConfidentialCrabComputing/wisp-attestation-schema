@@ -3,16 +3,21 @@ import { createHash } from "node:crypto";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import {
+  CollateralFetchError,
+  COLLATERAL_TIMEOUT_MS,
+  makeCollateralVerifier,
   verifyAttestation,
   AttestationStatus,
   AttestationFailureReason,
   type AttestationResponse,
   type ExpectedPinSet,
   type EventLogEntry,
+  type DcapQvlWithCollateral,
   type QuoteVerifyFn,
   type VerifyParams,
   type VerifierDeps,
 } from "../src/index.js";
+import { VerifierLoadError } from "../src/errors.js";
 
 // ---------------------------------------------------------------------------
 // Fixture builder — synthesizes a self-consistent attestation response the way
@@ -318,6 +323,47 @@ describe("verifyAttestation", () => {
     const result = await verifyAttestation(f.params, f.deps);
     expect(result.status).toBe(AttestationStatus.Failed);
     expect(result.reason).toContain(AttestationFailureReason.BadSignature);
+    expect(result.failureReason).toBe(AttestationFailureReason.BadSignature);
+  });
+
+  it("fails with CollateralUnavailable, not BadSignature, when the collateral fetch fails", async () => {
+    const f = buildFixture();
+    f.deps.verifyQuote = vi.fn<QuoteVerifyFn>(async () => {
+      throw new CollateralFetchError("pccs.example", new Error("fetch failed"));
+    });
+    const result = await verifyAttestation(f.params, f.deps);
+    expect(result.status).toBe(AttestationStatus.Failed);
+    expect(result.failureReason).toBe(AttestationFailureReason.CollateralUnavailable);
+    // The string keeps the transport prefix wisp-desktop already maps and every
+    // support grep already matches; the typed field carries the precision.
+    expect(result.reason).toMatch(
+      /^attestation_unreachable: collateral fetch failed \(pccs\.example\): /,
+    );
+    expect(result.reason).toContain("fetch failed");
+  });
+
+  it("fails with VerifierError, not BadSignature, when dcap-qvl fails to load", async () => {
+    const f = buildFixture();
+    f.deps.verifyQuote = vi.fn<QuoteVerifyFn>(async () => {
+      throw new VerifierLoadError(new Error("ENOENT: dcap-qvl-web_bg.wasm"));
+    });
+    const result = await verifyAttestation(f.params, f.deps);
+    expect(result.status).toBe(AttestationStatus.Failed);
+    expect(result.failureReason).toBe(AttestationFailureReason.VerifierError);
+    expect(result.reason).toBe(
+      "verifier_error: dcap-qvl failed to load: ENOENT: dcap-qvl-web_bg.wasm",
+    );
+  });
+
+  it("names a cause when the quote verifier rejects with a non-Error value", async () => {
+    const f = buildFixture();
+    f.deps.verifyQuote = vi.fn<QuoteVerifyFn>(async () => {
+      throw { code: "InvalidSignature" };
+    });
+    const result = await verifyAttestation(f.params, f.deps);
+    expect(result.failureReason).toBe(AttestationFailureReason.BadSignature);
+    expect(result.reason).toContain("InvalidSignature");
+    expect(result.reason).not.toContain("undefined");
   });
 
   it("fails with TcbOutdated when status is not allowed by policy", async () => {
@@ -469,6 +515,19 @@ describe("verifyAttestation", () => {
     expect(result.reason).toBe(AttestationFailureReason.MalformedQuote);
   });
 
+  it("classifies and names an unexpected throw as VerifierError", async () => {
+    const f = buildFixture();
+    f.deps.now = () => {
+      throw "clock unavailable"; // a non-Error, as the defensive catch must survive
+    };
+    const result = await verifyAttestation(f.params, f.deps);
+    expect(result.status).toBe(AttestationStatus.Failed);
+    expect(result.failureReason).toBe(AttestationFailureReason.VerifierError);
+    expect(result.reason).toBe(
+      `${AttestationFailureReason.VerifierError}: clock unavailable`,
+    );
+  });
+
   it("fails (never throws) when the event log is not parseable", async () => {
     const f = buildFixture();
     f.params.response.event_log = "}{not json";
@@ -484,10 +543,164 @@ describe("verifyAttestation", () => {
     expect(result.status).toBe(AttestationStatus.Verified);
   });
 
+  // --- The typed discriminant ----------------------------------------------
+  // A `Failed` result carrying no `failureReason` is not transient, so a branch
+  // that forgets the field silently blocks the gate for the full re-attest
+  // interval. Every branch that can fail is listed here.
+  const failureBranches: Array<[AttestationFailureReason, (f: Fixture) => void]> = [
+    [
+      AttestationFailureReason.MalformedQuote,
+      (f) => {
+        f.params.response.quote = Buffer.alloc(100).toString("base64");
+      },
+    ],
+    [
+      AttestationFailureReason.NonceMismatch,
+      (f) => {
+        f.params.nonce = "ff".repeat(32);
+      },
+    ],
+    [
+      AttestationFailureReason.SignerMismatch,
+      (f) => {
+        f.params.response.session_sig = signBind(secp256k1.utils.randomSecretKey(), f.nonce);
+      },
+    ],
+    [
+      AttestationFailureReason.BadSignature,
+      (f) => {
+        f.deps.verifyQuote = async () => {
+          throw new Error("quote signature invalid");
+        };
+      },
+    ],
+    [
+      AttestationFailureReason.CollateralUnavailable,
+      (f) => {
+        f.deps.verifyQuote = async () => {
+          throw new CollateralFetchError("pccs.example", new Error("fetch failed"));
+        };
+      },
+    ],
+    [
+      AttestationFailureReason.TcbOutdated,
+      (f) => {
+        f.deps.verifyQuote = async () => ({ status: "OutOfDate" });
+      },
+    ],
+    [
+      AttestationFailureReason.DebugMode,
+      (f) => {
+        f.params.response.quote = patchQuoteBody(f.params.response.quote, (body) => {
+          body[120] |= 0x01;
+        });
+      },
+    ],
+    [
+      AttestationFailureReason.MrOwnerNonZero,
+      (f) => {
+        f.params.response.quote = patchQuoteBody(f.params.response.quote, (body) => {
+          body[232] = 0x01;
+        });
+      },
+    ],
+    [
+      AttestationFailureReason.HardwarePolicy,
+      (f) => {
+        f.params.hardwarePolicy = { allowedXfam: "00".repeat(8) };
+      },
+    ],
+    [
+      AttestationFailureReason.EventLogMismatch,
+      (f) => {
+        f.params.response.event_log = "}{not json";
+      },
+    ],
+    [
+      AttestationFailureReason.ComposeHashMismatch,
+      (f) => {
+        f.params.response.info.app_compose = f.appCompose.replace("wisp-proxy", "evil-proxy");
+      },
+    ],
+    [
+      AttestationFailureReason.MeasurementMismatch,
+      (f) => {
+        f.params.expected[0].appId = "00".repeat(20);
+      },
+    ],
+    [
+      AttestationFailureReason.VerifierError,
+      (f) => {
+        f.deps.now = () => {
+          throw new Error("clock unavailable");
+        };
+      },
+    ],
+  ];
+
+  it.each(failureBranches)(
+    "stamps failureReason %s on the Failed result",
+    async (expectedReason, mutate) => {
+      const f = buildFixture();
+      mutate(f);
+      const result = await verifyAttestation(f.params, f.deps);
+      expect(result.status).toBe(AttestationStatus.Failed);
+      expect(result.failureReason).toBe(expectedReason);
+      expect(result.reason).not.toContain("undefined");
+    },
+  );
+
+  it("turns a stalled collateral fetch into a result, never a throw", async () => {
+    vi.useFakeTimers();
+    try {
+      const f = buildFixture();
+      const qvl: DcapQvlWithCollateral = {
+        js_get_collateral: () => new Promise<never>(() => {}),
+        js_verify: () => ({ status: "UpToDate" }),
+      };
+      f.deps.verifyQuote = makeCollateralVerifier(
+        qvl,
+        "https://pccs.example/tdx/certification/v4",
+      );
+
+      const settled = verifyAttestation(f.params, f.deps);
+      await vi.advanceTimersByTimeAsync(COLLATERAL_TIMEOUT_MS);
+      const result = await settled;
+
+      expect(result.status).toBe(AttestationStatus.Failed);
+      expect(result.failureReason).toBe(AttestationFailureReason.CollateralUnavailable);
+      expect(result.reason).toContain("pccs.example");
+      expect(result.reason).toContain(`${COLLATERAL_TIMEOUT_MS}ms`);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not call the expensive quote verifier when a cheap check fails", async () => {
     const f = buildFixture();
     f.params.nonce = "ff".repeat(32); // step 1 fails
     await verifyAttestation(f.params, f.deps);
     expect(f.deps.verifyQuote).not.toHaveBeenCalled();
+  });
+
+  it("does not fetch collateral for a replayed nonce or an unbound signer", async () => {
+    const replayed = (f: Fixture) => {
+      f.params.nonce = "ff".repeat(32);
+    };
+    const unbound = (f: Fixture) => {
+      f.params.response.session_sig = signBind(secp256k1.utils.randomSecretKey(), f.nonce);
+    };
+    for (const mutate of [replayed, unbound]) {
+      const f = buildFixture();
+      mutate(f);
+      const js_get_collateral = vi.fn<DcapQvlWithCollateral["js_get_collateral"]>();
+      f.deps.verifyQuote = makeCollateralVerifier(
+        { js_get_collateral, js_verify: () => ({ status: "UpToDate" }) },
+        "https://pccs.example/tdx/certification/v4",
+      );
+      const result = await verifyAttestation(f.params, f.deps);
+      expect(result.status).toBe(AttestationStatus.Failed);
+      expect(js_get_collateral).not.toHaveBeenCalled();
+    }
   });
 });

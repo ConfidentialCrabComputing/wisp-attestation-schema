@@ -31,7 +31,10 @@ export {
   type VerifyParams,
   type VerifierDeps,
 } from "./verifier.js";
+export { CollateralFetchError, isCollateralFetchError } from "./errors.js";
 export {
+  COLLATERAL_TIMEOUT_MS,
+  COLLATERAL_RETRY_DELAY_MS,
   makeQuoteVerifier,
   makeCollateralVerifier,
   type DcapQvl,
