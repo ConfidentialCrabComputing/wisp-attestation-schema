@@ -17,6 +17,7 @@ import {
   type VerifyParams,
   type VerifierDeps,
 } from "../src/index.js";
+import { VerifierLoadError } from "../src/errors.js";
 
 // ---------------------------------------------------------------------------
 // Fixture builder — synthesizes a self-consistent attestation response the way
@@ -339,6 +340,19 @@ describe("verifyAttestation", () => {
       /^attestation_unreachable: collateral fetch failed \(pccs\.example\): /,
     );
     expect(result.reason).toContain("fetch failed");
+  });
+
+  it("fails with VerifierError, not BadSignature, when dcap-qvl fails to load", async () => {
+    const f = buildFixture();
+    f.deps.verifyQuote = vi.fn<QuoteVerifyFn>(async () => {
+      throw new VerifierLoadError(new Error("ENOENT: dcap-qvl-web_bg.wasm"));
+    });
+    const result = await verifyAttestation(f.params, f.deps);
+    expect(result.status).toBe(AttestationStatus.Failed);
+    expect(result.failureReason).toBe(AttestationFailureReason.VerifierError);
+    expect(result.reason).toBe(
+      "verifier_error: dcap-qvl failed to load: ENOENT: dcap-qvl-web_bg.wasm",
+    );
   });
 
   it("names a cause when the quote verifier rejects with a non-Error value", async () => {

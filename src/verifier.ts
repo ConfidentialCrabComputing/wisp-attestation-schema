@@ -22,7 +22,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { describeError, isCollateralFetchError } from "./errors.js";
+import { describeError, isCollateralFetchError, isVerifierLoadError } from "./errors.js";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 
@@ -447,12 +447,20 @@ export async function verifyAttestation(
         );
       }
     } catch (err) {
-      // The collateral fetch and the signature check share this one channel; only
-      // a throw from the check itself is a cryptographic verdict.
+      // The module load, the collateral fetch and the signature check share this
+      // one channel. The first two are tagged where they happen; anything else a
+      // verifier throws — dcap-qvl's own verdict or a custom verifier's
+      // failure — is reported as a bad signature.
       if (isCollateralFetchError(err)) {
         return fail(AttestationFailureReason.CollateralUnavailable, flags, {
           tcb: { tdxVersion },
           reason: `${AttestationFailureReason.Unreachable}: ${describeError(err)}`,
+        });
+      }
+      if (isVerifierLoadError(err)) {
+        return fail(AttestationFailureReason.VerifierError, flags, {
+          tcb: { tdxVersion },
+          reason: `${AttestationFailureReason.VerifierError}: ${describeError(err)}`,
         });
       }
       return fail(AttestationFailureReason.BadSignature, flags, {

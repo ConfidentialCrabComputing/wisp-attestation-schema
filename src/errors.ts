@@ -38,6 +38,32 @@ export function isCollateralFetchError(err: unknown): err is CollateralFetchErro
   );
 }
 
+/** Recognised by {@link isVerifierLoadError} via this `code`, for the same reason. */
+export const VERIFIER_LOAD_ERROR_CODE = "ERR_VERIFIER_LOAD";
+
+/**
+ * The dcap-qvl WASM module could not be loaded. It is awaited through the same
+ * `QuoteVerifyFn` channel as the signature check, so untagged it would read as
+ * `bad_signature` — a setup fault reported as a cryptographic verdict.
+ */
+export class VerifierLoadError extends Error {
+  readonly code = VERIFIER_LOAD_ERROR_CODE;
+
+  constructor(cause: unknown) {
+    super(`dcap-qvl failed to load: ${oneLine(rawDescription(cause))}`, { cause });
+    this.name = "VerifierLoadError";
+  }
+}
+
+export function isVerifierLoadError(err: unknown): err is VerifierLoadError {
+  return (
+    typeof err === "object" &&
+    err !== null &&
+    "code" in err &&
+    err.code === VERIFIER_LOAD_ERROR_CODE
+  );
+}
+
 /** What a reason string says when the thrown value describes nothing at all. */
 const NO_CAUSE = "no cause reported";
 
