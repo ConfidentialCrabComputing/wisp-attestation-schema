@@ -15,6 +15,10 @@ const tcbInfo = JSON.parse(
 ).tcbInfo as { issueDate: string; nextUpdate: string };
 
 const realFetch = globalThis.fetch;
+const tcbUrl = recorded.responses.find((r) => r.url.includes("/tcb?"))!.url;
+
+/** Bodies to serve instead of the recorded ones, by URL. Cleared after each test. */
+const tampered = new Map<string, string>();
 
 /** Serve the recorded PCCS responses; anything else goes to the real fetch. */
 function replayPccs() {
@@ -24,7 +28,7 @@ function replayPccs() {
       const url = input instanceof Request ? input.url : String(input);
       const hit = recorded.responses.find((r) => r.url === url);
       if (!hit) return realFetch(input, init);
-      const response = new Response(hit.body, { status: hit.status, headers: hit.headers });
+      const response = new Response(tampered.get(url) ?? hit.body, { status: hit.status, headers: hit.headers });
       // dcap-qvl parses `response.url`, which a constructed Response leaves empty.
       Object.defineProperty(response, "url", { value: hit.url });
       return response;
@@ -43,6 +47,7 @@ describe("the recorded quote", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+    tampered.clear();
   });
 
   it("verifies against its recorded collateral", async () => {
@@ -62,5 +67,24 @@ describe("the recorded quote", () => {
     await expect(loadDcapVerifyQuote(recorded.pccsUrl)(quote)).rejects.toThrow(
       /tcb ?info.*expired/i,
     );
+  });
+
+  it("refuses the quote with one byte of its TD report flipped", async () => {
+    at(tcbInfo.issueDate, 24 * 3600);
+    const forged = quote.slice();
+    forged[48 + 520] ^= 1; // first byte of report_data, inside the signed TD report
+    await expect(loadDcapVerifyQuote(recorded.pccsUrl)(forged)).rejects.toThrow(/signature/i);
+  });
+
+  it("refuses a TCB Info whose signed nextUpdate was pushed forward", async () => {
+    const body = recorded.responses.find((r) => r.url === tcbUrl)!.body;
+    const extended = body.replace(
+      `"nextUpdate":"${tcbInfo.nextUpdate}"`,
+      `"nextUpdate":"2099-01-01T00:00:00Z"`,
+    );
+    expect(extended).not.toBe(body);
+    tampered.set(tcbUrl, extended);
+    at(tcbInfo.nextUpdate, 1);
+    await expect(loadDcapVerifyQuote(recorded.pccsUrl)(quote)).rejects.toThrow(/signature/i);
   });
 });
