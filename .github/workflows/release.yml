@@ -17,6 +17,8 @@ jobs:
           node-version: 20
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # The browser build's tests run in headless Chromium.
+      - run: pnpm exec playwright install --with-deps chromium
       - run: pnpm build
       - run: pnpm test
 
@@ -37,6 +39,7 @@ jobs:
           cache: pnpm
           registry-url: https://npm.pkg.github.com
       - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium
       # prepublishOnly re-runs build + test; the in-repo GITHUB_TOKEN has
       # packages:write for this org, so no PAT is needed to publish.
       - run: pnpm publish --no-git-checks

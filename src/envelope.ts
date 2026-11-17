@@ -17,12 +17,13 @@
  * refresher maps that to "keep the current pins" and never widens the accepted set.
  */
 
-import { verify as cryptoVerify } from "node:crypto";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import { z } from "zod";
+import { concatBytes, equalBytes, fromBase64, hexToBytes, toBase64 } from "./bytes.js";
 import { parseExpectedDocument, type ExpectedDocument } from "./document.js";
 
 /** The 12-byte Ed25519 SubjectPublicKeyInfo DER prefix (RFC 8410). */
-const ED25519_SPKI_PREFIX = Buffer.from("302a300506032b6570032100", "hex");
+const ED25519_SPKI_PREFIX = hexToBytes("302a300506032b6570032100");
 
 export enum SignedPinsErrorKind {
   MalformedEnvelope = "malformed_envelope",
@@ -56,20 +57,38 @@ export type SignedEnvelope = z.infer<typeof SignedEnvelopeSchema>;
 
 /**
  * Accept either a full SPKI PEM or a raw 32-byte base64 Ed25519 key, returning a
- * PEM `crypto.verify` accepts. Wrapping a raw key keeps the embedded constant
- * and test fixtures compact. Throws on anything that is neither.
+ * SPKI PEM. Wrapping a raw key keeps the embedded constant and test fixtures
+ * compact. Throws on anything that is neither.
  */
 export function toEd25519PublicKeyPem(input: string): string {
   const trimmed = input.trim();
   if (trimmed.includes("-----BEGIN")) return trimmed;
-  const raw = Buffer.from(trimmed, "base64");
-  if (raw.length !== 32) {
+  let raw: Uint8Array | undefined;
+  try {
+    raw = fromBase64(trimmed);
+  } catch {
+    // reported below, with the length check's message
+  }
+  if (raw?.length !== 32) {
     throw new Error(
       "expected an Ed25519 public key as a SPKI PEM or a raw 32-byte base64 string",
     );
   }
-  const der = Buffer.concat([ED25519_SPKI_PREFIX, raw]);
-  return `-----BEGIN PUBLIC KEY-----\n${der.toString("base64")}\n-----END PUBLIC KEY-----\n`;
+  const der = concatBytes(ED25519_SPKI_PREFIX, raw);
+  return `-----BEGIN PUBLIC KEY-----\n${toBase64(der)}\n-----END PUBLIC KEY-----\n`;
+}
+
+/** The raw 32-byte key of an Ed25519 SPKI PEM; throws on any other key or shape. */
+function ed25519KeyFromPem(pem: string): Uint8Array {
+  const body = pem
+    .replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----/g, "")
+    .replace(/\s+/g, "");
+  const der = fromBase64(body);
+  const prefix = der.subarray(0, ED25519_SPKI_PREFIX.length);
+  if (der.length !== ED25519_SPKI_PREFIX.length + 32 || !equalBytes(prefix, ED25519_SPKI_PREFIX)) {
+    throw new Error("not an Ed25519 SPKI public key");
+  }
+  return der.subarray(ED25519_SPKI_PREFIX.length);
 }
 
 /**
@@ -92,12 +111,16 @@ export function verifySignedExpectedDocument(
     );
   }
 
-  const payloadBytes = Buffer.from(parsed.data.payload, "base64");
-  const signature = Buffer.from(parsed.data.signature, "base64");
-
+  let payloadBytes: Uint8Array;
   let signatureOk = false;
   try {
-    signatureOk = cryptoVerify(null, payloadBytes, publicKeyPem, signature);
+    payloadBytes = fromBase64(parsed.data.payload);
+    const signature = fromBase64(parsed.data.signature);
+    // zip215: false is RFC 8032's strict verification, the rule OpenSSL — the
+    // proxy's signer and this package's former verifier — applies.
+    signatureOk = ed25519.verify(signature, payloadBytes, ed25519KeyFromPem(publicKeyPem), {
+      zip215: false,
+    });
   } catch (err) {
     throw new SignedPinsError(
       SignedPinsErrorKind.BadSignature,
@@ -113,7 +136,7 @@ export function verifySignedExpectedDocument(
 
   let raw: unknown;
   try {
-    raw = JSON.parse(payloadBytes.toString("utf8"));
+    raw = JSON.parse(new TextDecoder().decode(payloadBytes));
   } catch {
     throw new SignedPinsError(
       SignedPinsErrorKind.SchemaInvalid,

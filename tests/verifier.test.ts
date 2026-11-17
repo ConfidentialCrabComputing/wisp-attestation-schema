@@ -1,5 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
-import { createHash } from "node:crypto";
+// Test-local, never global: the browser project must still catch a `Buffer`
+// left in src/.
+import { Buffer } from "buffer";
+import { sha256 as nobleSha256, sha384 as nobleSha384 } from "@noble/hashes/sha2.js";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import {
@@ -33,10 +36,10 @@ const QUOTE_BODY_LEN = 584;
 const BIND_PREFIX = "wisp-bind:v1";
 
 function sha256(buf: Buffer): Buffer {
-  return createHash("sha256").update(buf).digest();
+  return Buffer.from(nobleSha256(buf));
 }
 function sha384(buf: Buffer): Buffer {
-  return createHash("sha384").update(buf).digest();
+  return Buffer.from(nobleSha384(buf));
 }
 
 function ethAddress(secretKey: Uint8Array): string {
@@ -442,6 +445,18 @@ describe("verifyAttestation", () => {
     f.params.response.event_log = JSON.stringify(tampered);
     const result = await verifyAttestation(f.params, f.deps);
     expect(result.status).toBe(AttestationStatus.Failed);
+    expect(result.reason).toBe(AttestationFailureReason.EventLogMismatch);
+  });
+
+  it("fails with EventLogMismatch when a payload is not whole hex bytes, even if pinned", async () => {
+    // A lenient decoder drops the trailing nibble, so the replay would match the
+    // measured bytes while the payload string read as the app id says otherwise.
+    const f = buildFixture();
+    const forged = f.events.map((e) => ({ ...e }));
+    forged[2].event_payload = f.appId + "f";
+    f.params.response.event_log = JSON.stringify(forged);
+    f.params.expected = [{ ...f.params.expected[0], appId: f.appId + "f" }];
+    const result = await verifyAttestation(f.params, f.deps);
     expect(result.reason).toBe(AttestationFailureReason.EventLogMismatch);
   });
 
