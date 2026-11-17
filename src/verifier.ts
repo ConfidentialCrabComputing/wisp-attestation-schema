@@ -21,10 +21,18 @@
  * "does not call the expensive quote verifier" test).
  */
 
-import { createHash } from "node:crypto";
 import { describeError, isCollateralFetchError, isVerifierLoadError } from "./errors.js";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
+import { sha256, sha384 } from "@noble/hashes/sha2.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
+import {
+  concatBytes,
+  equalBytes,
+  fromBase64,
+  hexToBytes,
+  toHex as hex,
+  utf8ToBytes,
+} from "./bytes.js";
 
 // ---------------------------------------------------------------------------
 // Public types
@@ -211,18 +219,11 @@ const OFF = {
 
 const BIND_PREFIX = "wisp-bind:v1";
 const RTMR_INDEX = 3;
-const RTMR_INIT = Buffer.alloc(48);
+const RTMR_INIT = new Uint8Array(48);
 
 // ---------------------------------------------------------------------------
 // Small pure helpers
 // ---------------------------------------------------------------------------
-
-function sha256(buf: Buffer): Buffer {
-  return createHash("sha256").update(buf).digest();
-}
-function sha384(buf: Buffer): Buffer {
-  return createHash("sha384").update(buf).digest();
-}
 
 /** Strip `0x`/`sha256:` prefixes and lowercase, for measurement comparisons. */
 function norm(value: string): string {
@@ -233,21 +234,33 @@ function norm(value: string): string {
     .toLowerCase();
 }
 
-/** Decode a quote that may be hex (optionally `0x`) or base64. */
-function decodeQuote(quote: string): Buffer {
+/**
+ * Decode a quote that may be hex (optionally `0x`) or base64. Input that is
+ * neither decodes to nothing, which the length check reads as malformed.
+ */
+function decodeQuote(quote: string): Uint8Array {
   const clean = quote.replace(/^0x/, "");
   // Any non-hex character ⇒ treat the original as base64 (RedPill heuristic).
   if (/[^0-9a-fA-F]/.test(clean) || clean.length % 2 !== 0) {
-    return Buffer.from(quote, "base64");
+    try {
+      return fromBase64(quote);
+    } catch {
+      return new Uint8Array(0);
+    }
   }
-  return Buffer.from(clean, "hex");
+  return hexToBytes(clean);
 }
 
-function hex(buf: Buffer): string {
-  return buf.toString("hex");
+/** Hex to bytes, or no bytes when it is not hex — every caller checks the length. */
+function hexOrEmpty(value: string): Uint8Array {
+  try {
+    return hexToBytes(value);
+  } catch {
+    return new Uint8Array(0);
+  }
 }
 
-function isAllZero(buf: Buffer): boolean {
+function isAllZero(buf: Uint8Array): boolean {
   return buf.every((b) => b === 0);
 }
 
@@ -257,7 +270,7 @@ function parseEventLog(raw: string | EventLogEntry[]): EventLogEntry[] {
     return JSON.parse(raw) as EventLogEntry[];
   } catch {
     // dstack may hand back the event log base64-encoded.
-    return JSON.parse(Buffer.from(raw, "base64").toString("utf8")) as EventLogEntry[];
+    return JSON.parse(new TextDecoder().decode(fromBase64(raw))) as EventLogEntry[];
   }
 }
 
@@ -270,26 +283,27 @@ function parseEventLog(raw: string | EventLogEntry[]): EventLogEntry[] {
  * payloads to the Intel-signed RTMR3, closing the defense-in-depth gap noted at
  * the call site.
  */
-function rtmrEventDigest(e: EventLogEntry): Buffer {
-  const type = Buffer.alloc(4);
-  type.writeUInt32LE(Number(e.event_type ?? 0) >>> 0, 0);
+function rtmrEventDigest(e: EventLogEntry): Uint8Array {
+  const type = new Uint8Array(4);
+  new DataView(type.buffer).setUint32(0, Number(e.event_type ?? 0) >>> 0, true);
   return sha384(
-    Buffer.concat([
+    concatBytes(
       type,
-      Buffer.from(":"),
-      Buffer.from(e.event ?? "", "utf8"),
-      Buffer.from(":"),
-      Buffer.from(e.event_payload ?? "", "hex"),
-    ]),
+      utf8ToBytes(":"),
+      utf8ToBytes(e.event ?? ""),
+      utf8ToBytes(":"),
+      // Throws on a payload that is not hex; the caller reads that as a mismatch.
+      hexToBytes(e.event_payload ?? ""),
+    ),
   );
 }
 
 /** Replay the RTMR by extending: mr = SHA384(mr ‖ digest) over its imr-N events. */
-function replayRtmr(events: EventLogEntry[], imr: number): Buffer {
-  let mr: Buffer = RTMR_INIT;
+function replayRtmr(events: EventLogEntry[], imr: number): Uint8Array {
+  let mr = RTMR_INIT;
   for (const e of events) {
     if (Number(e.imr) !== imr) continue;
-    mr = sha384(Buffer.concat([mr, rtmrEventDigest(e)]));
+    mr = sha384(concatBytes(mr, rtmrEventDigest(e)));
   }
   return mr;
 }
@@ -298,19 +312,16 @@ function replayRtmr(events: EventLogEntry[], imr: number): Buffer {
  * Recover the Ethereum-style address that produced a 65-byte ECDSA signature in
  * the standard `r(32) ‖ s(32) ‖ v(1)` layout (v is 0/1 or the 27/28 convention).
  */
-function recoverAddress(sessionSig: string, messageHash: Buffer): string {
-  const sig = Buffer.from(norm(sessionSig), "hex");
+function recoverAddress(sessionSig: string, messageHash: Uint8Array): string {
+  const sig = hexToBytes(norm(sessionSig));
   if (sig.length !== 65) throw new Error("session_sig must be 65 bytes");
   const recovery = sig[64] >= 27 ? sig[64] - 27 : sig[64];
   if (recovery !== 0 && recovery !== 1) throw new Error("invalid recovery byte");
-  const point = secp256k1.Signature.fromBytes(
-    Uint8Array.from(sig.subarray(0, 64)),
-    "compact",
-  )
+  const point = secp256k1.Signature.fromBytes(sig.subarray(0, 64), "compact")
     .addRecoveryBit(recovery)
-    .recoverPublicKey(Uint8Array.from(messageHash));
+    .recoverPublicKey(messageHash);
   const pub = point.toBytes(false); // uncompressed: 0x04 ‖ x ‖ y
-  return Buffer.from(keccak_256(pub.subarray(1))).subarray(-20).toString("hex");
+  return hex(keccak_256(pub.subarray(1)).subarray(-20));
 }
 
 // ---------------------------------------------------------------------------
@@ -396,9 +407,9 @@ export async function verifyAttestation(
     const mrConfig = slice(OFF.mrConfig);
 
     // --- Step 1: liveness / nonce echo (T3) -------------------------------
-    const nonceBytes = Buffer.from(norm(nonce), "hex");
+    const nonceBytes = hexOrEmpty(norm(nonce));
     const echoedNonce = reportData.subarray(32, 64);
-    if (nonceBytes.length !== 32 || !echoedNonce.equals(nonceBytes)) {
+    if (nonceBytes.length !== 32 || !equalBytes(echoedNonce, nonceBytes)) {
       return fail(AttestationFailureReason.NonceMismatch, {
         nonceEchoed: false,
         signerBound: false,
@@ -407,15 +418,16 @@ export async function verifyAttestation(
 
     // --- Step 2: signer binding (T4) --------------------------------------
     const addr = norm(response.signing_address);
-    const addrBytes = Buffer.from(addr, "hex");
-    const expectedReportAddr = Buffer.alloc(32);
-    addrBytes.copy(expectedReportAddr, 12); // right-aligned (ABI word): 12 zero bytes ‖ 20-byte address
-    const bindsAddress = reportData.subarray(0, 32).equals(expectedReportAddr);
+    const addrBytes = hexOrEmpty(addr);
+    // right-aligned (ABI word): 12 zero bytes ‖ 20-byte address
+    const bindsAddress =
+      addrBytes.length === 20 &&
+      equalBytes(reportData.subarray(0, 32), concatBytes(new Uint8Array(12), addrBytes));
 
     let signerBound = false;
     if (bindsAddress) {
       try {
-        const bindHash = sha256(Buffer.concat([Buffer.from(BIND_PREFIX), nonceBytes]));
+        const bindHash = sha256(concatBytes(utf8ToBytes(BIND_PREFIX), nonceBytes));
         const recovered = recoverAddress(response.session_sig, bindHash);
         signerBound = recovered === addr;
       } catch {
@@ -435,7 +447,7 @@ export async function verifyAttestation(
     let tcb: AttestationResult["tcb"];
     const tdxVersion = response.info.tcb_info?.tdx_version;
     try {
-      const qv = await deps.verifyQuote(Uint8Array.from(quoteBytes));
+      const qv = await deps.verifyQuote(quoteBytes.slice());
       tcb = { tdxVersion, status: qv.status };
       if (!tcbPolicy.includes(qv.status)) {
         return fail(AttestationFailureReason.TcbOutdated, flags, { tcb });
@@ -489,13 +501,14 @@ export async function verifyAttestation(
 
     // --- Step 5: RTMR3 replay (Decision B) --------------------------------
     let events: EventLogEntry[];
+    let replayed: Uint8Array;
     try {
       events = parseEventLog(response.event_log);
+      replayed = replayRtmr(events, RTMR_INDEX);
     } catch {
       return fail(AttestationFailureReason.EventLogMismatch, flags, { tcb });
     }
-    const replayed = replayRtmr(events, RTMR_INDEX);
-    if (!replayed.equals(slice(OFF.rtmr3))) {
+    if (!equalBytes(replayed, slice(OFF.rtmr3))) {
       return fail(AttestationFailureReason.EventLogMismatch, flags, { tcb });
     }
     // We read app_id / key_provider from the event *payload*. Because the replay
@@ -516,7 +529,7 @@ export async function verifyAttestation(
     measurements.mrtd = hex(mrTd);
 
     // --- Step 6: compose-hash recompute -----------------------------------
-    const composeHash = hex(sha256(Buffer.from(response.info.app_compose)));
+    const composeHash = hex(sha256(utf8ToBytes(response.info.app_compose)));
     measurements.composeHash = composeHash;
     const mrConfigPrefix = "01" + composeHash;
     if (

@@ -2,3 +2,5 @@ node_modules
 dist
 *.tgz
 *.log
+.vitest-attachments
+__screenshots__

@@ -1,9 +1,5 @@
 import { describe, it, expect } from "vitest";
-import {
-  generateKeyPairSync,
-  sign as cryptoSign,
-  type KeyObject,
-} from "node:crypto";
+import { ed25519 } from "@noble/curves/ed25519.js";
 import {
   SignedEnvelopeSchema,
   SignedPinsError,
@@ -34,18 +30,26 @@ function makeDoc(overrides: Record<string, unknown> = {}): Record<string, unknow
   };
 }
 
+const toBase64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
+const utf8 = (text: string) => new TextEncoder().encode(text);
+
+/** The 12-byte Ed25519 SubjectPublicKeyInfo DER prefix (RFC 8410). */
+const SPKI_PREFIX = Uint8Array.from([
+  0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+]);
+
 interface Keys {
-  privateKey: KeyObject;
+  privateKey: Uint8Array;
   publicPem: string;
   publicRawBase64: string;
 }
 
 function makeKeys(): Keys {
-  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  const publicPem = publicKey.export({ type: "spki", format: "pem" }).toString();
-  const der = publicKey.export({ type: "spki", format: "der" });
-  const publicRawBase64 = der.subarray(12).toString("base64");
-  return { privateKey, publicPem, publicRawBase64 };
+  const privateKey = ed25519.utils.randomSecretKey();
+  const raw = ed25519.getPublicKey(privateKey);
+  const der = new Uint8Array([...SPKI_PREFIX, ...raw]);
+  const publicPem = `-----BEGIN PUBLIC KEY-----\n${toBase64(der)}\n-----END PUBLIC KEY-----\n`;
+  return { privateKey, publicPem, publicRawBase64: toBase64(raw) };
 }
 
 /**
@@ -55,14 +59,13 @@ function makeKeys(): Keys {
  */
 function signEnvelope(
   doc: unknown,
-  privateKey: KeyObject,
+  privateKey: Uint8Array,
   keyId?: string,
 ): SignedEnvelope {
-  const bytes = Buffer.from(JSON.stringify(doc), "utf8");
-  const sig = cryptoSign(null, bytes, privateKey);
+  const bytes = utf8(JSON.stringify(doc));
   const envelope: SignedEnvelope = {
-    payload: bytes.toString("base64"),
-    signature: sig.toString("base64"),
+    payload: toBase64(bytes),
+    signature: toBase64(ed25519.sign(bytes, privateKey)),
   };
   if (keyId) envelope.keyId = keyId;
   return envelope;
@@ -103,7 +106,20 @@ describe("toEd25519PublicKeyPem", () => {
 
   it("throws on input that is neither a PEM nor a 32-byte base64 key", () => {
     expect(() => toEd25519PublicKeyPem("not-a-key")).toThrow();
-    expect(() => toEd25519PublicKeyPem(Buffer.alloc(31).toString("base64"))).toThrow();
+    expect(() => toEd25519PublicKeyPem(toBase64(new Uint8Array(31)))).toThrow();
+  });
+
+  it("throws on a PEM that is not an Ed25519 SPKI public key", () => {
+    const { privateKey } = makeKeys();
+    // PKCS#8 Ed25519 private key (RFC 8410): prefix + the 32-byte seed.
+    const pkcs8 = new Uint8Array([
+      0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+      0x04, 0x20, ...privateKey,
+    ]);
+    const privatePem = `-----BEGIN PRIVATE KEY-----\n${toBase64(pkcs8)}\n-----END PRIVATE KEY-----\n`;
+    expect(() => toEd25519PublicKeyPem(privatePem)).toThrow(/not an Ed25519 SPKI public key/);
+    const wrongLength = `-----BEGIN PUBLIC KEY-----\n${toBase64(new Uint8Array(44))}\n-----END PUBLIC KEY-----`;
+    expect(() => toEd25519PublicKeyPem(wrongLength)).toThrow();
   });
 });
 
@@ -133,7 +149,7 @@ describe("verifySignedExpectedDocument", () => {
     const envelope = signEnvelope(makeDoc(), privateKey);
     const tampered: SignedEnvelope = {
       ...envelope,
-      payload: Buffer.from(JSON.stringify(makeDoc({ version: 99 }))).toString("base64"),
+      payload: toBase64(utf8(JSON.stringify(makeDoc({ version: 99 })))),
     };
     try {
       verifySignedExpectedDocument(tampered, publicPem);
@@ -154,10 +170,10 @@ describe("verifySignedExpectedDocument", () => {
 
   it("throws SchemaInvalid when a validly-signed payload is not JSON", () => {
     const { privateKey, publicPem } = makeKeys();
-    const bytes = Buffer.from("this is not json", "utf8");
+    const bytes = utf8("this is not json");
     const envelope: SignedEnvelope = {
-      payload: bytes.toString("base64"),
-      signature: cryptoSign(null, bytes, privateKey).toString("base64"),
+      payload: toBase64(bytes),
+      signature: toBase64(ed25519.sign(bytes, privateKey)),
     };
     try {
       verifySignedExpectedDocument(envelope, publicPem);

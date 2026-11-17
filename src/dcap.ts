@@ -15,7 +15,7 @@
  * a throw from `js_verify` itself is a cryptographic verdict.
  */
 
-import { CollateralFetchError, isCollateralFetchError } from "./errors.js";
+import { CollateralFetchError, isCollateralFetchError, VerifierLoadError } from "./errors.js";
 import type { QuoteVerifyFn, QuoteVerification } from "./verifier.js";
 
 /**
@@ -96,6 +96,27 @@ export function makeCollateralVerifier(
     const collateralJson = await fetchCollateralJson(qvl, pccsUrl, rawQuote);
     return makeQuoteVerifier(qvl, collateralJson, now)(rawQuote);
   };
+}
+
+/**
+ * The `loadDcapVerifyQuote` of one build, given how that build instantiates the
+ * WASM. `init` runs on the first quote, so nothing loads before verification is
+ * asked for; its result is shared, and a failure is not — a transient one
+ * (EMFILE, a dropped request) must not fail every later verification. The
+ * failure leaves as a {@link VerifierLoadError}, a setup fault rather than a
+ * signature verdict.
+ */
+export function lazyDcapVerifyQuote(
+  init: () => Promise<DcapQvlWithCollateral>,
+): (pccsUrl: string) => QuoteVerifyFn {
+  let loading: Promise<DcapQvlWithCollateral> | null = null;
+  const load = () =>
+    (loading ??= init().catch((err: unknown) => {
+      loading = null;
+      throw new VerifierLoadError(err);
+    }));
+  return (pccsUrl) => async (rawQuote) =>
+    makeCollateralVerifier(await load(), pccsUrl)(rawQuote);
 }
 
 /**
