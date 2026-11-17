@@ -39,9 +39,11 @@ jobs:
           cache: pnpm
           registry-url: https://npm.pkg.github.com
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec playwright install --with-deps chromium
-      # prepublishOnly re-runs build + test; the in-repo GITHUB_TOKEN has
-      # packages:write for this org, so no PAT is needed to publish.
-      - run: pnpm publish --no-git-checks
+      # The test job already ran the suites on this commit. Skipping
+      # prepublishOnly keeps Chromium and its apt packages out of the job that
+      # holds packages:write. The in-repo GITHUB_TOKEN has packages:write for
+      # this org, so no PAT is needed to publish.
+      - run: pnpm build
+      - run: pnpm publish --no-git-checks --ignore-scripts
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

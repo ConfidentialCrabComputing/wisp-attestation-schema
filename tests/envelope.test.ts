@@ -108,6 +108,19 @@ describe("toEd25519PublicKeyPem", () => {
     expect(() => toEd25519PublicKeyPem("not-a-key")).toThrow();
     expect(() => toEd25519PublicKeyPem(toBase64(new Uint8Array(31)))).toThrow();
   });
+
+  it("throws on a PEM that is not an Ed25519 SPKI public key", () => {
+    const { privateKey } = makeKeys();
+    // PKCS#8 Ed25519 private key (RFC 8410): prefix + the 32-byte seed.
+    const pkcs8 = new Uint8Array([
+      0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+      0x04, 0x20, ...privateKey,
+    ]);
+    const privatePem = `-----BEGIN PRIVATE KEY-----\n${toBase64(pkcs8)}\n-----END PRIVATE KEY-----\n`;
+    expect(() => toEd25519PublicKeyPem(privatePem)).toThrow(/not an Ed25519 SPKI public key/);
+    const wrongLength = `-----BEGIN PUBLIC KEY-----\n${toBase64(new Uint8Array(44))}\n-----END PUBLIC KEY-----`;
+    expect(() => toEd25519PublicKeyPem(wrongLength)).toThrow();
+  });
 });
 
 describe("verifySignedExpectedDocument", () => {

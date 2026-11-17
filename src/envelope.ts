@@ -58,11 +58,16 @@ export type SignedEnvelope = z.infer<typeof SignedEnvelopeSchema>;
 /**
  * Accept either a full SPKI PEM or a raw 32-byte base64 Ed25519 key, returning a
  * SPKI PEM. Wrapping a raw key keeps the embedded constant and test fixtures
- * compact. Throws on anything that is neither.
+ * compact. Throws on anything that is neither, including a PEM that is not an
+ * Ed25519 SPKI public key (a private key, another algorithm), so a key the
+ * verifier would refuse is refused here, at configuration time.
  */
 export function toEd25519PublicKeyPem(input: string): string {
   const trimmed = input.trim();
-  if (trimmed.includes("-----BEGIN")) return trimmed;
+  if (trimmed.includes("-----BEGIN")) {
+    ed25519KeyFromPem(trimmed);
+    return trimmed;
+  }
   let raw: Uint8Array | undefined;
   try {
     raw = fromBase64(trimmed);

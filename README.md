@@ -44,6 +44,19 @@ dcap-qvl glue and its ~750 KB `.wasm` on the first verification, never with the
 page, from the URL the bundler emits the asset at. A bundler that does not
 handle `new URL("…", import.meta.url)` assets is not supported.
 
+In a page, dcap-qvl fetches the collateral (`/tcb`, `/qe/identity`) from the
+`pccsUrl` with the browser's `fetch` and reads its issuer chain from response
+headers. Those headers are not CORS-safelisted, so a cross-origin PCCS must send,
+besides `Access-Control-Allow-Origin`:
+
+```
+Access-Control-Expose-Headers: TCB-Info-Issuer-Chain, SGX-TCB-Info-Issuer-Chain, SGX-Enclave-Identity-Issuer-Chain
+```
+
+Without it the headers read as null and every verification fails to fetch
+collateral. The page's CSP also needs `'wasm-unsafe-eval'` in `script-src` and the
+PCCS origin in `connect-src`.
+
 Both builds are tested on the same suites: `pnpm test` runs them under Node and
 in headless Chromium (Playwright; `pnpm exec playwright install chromium` once).
 `tests/fixtures/recorded-quote.json` is a real TDX quote with the PCCS responses
