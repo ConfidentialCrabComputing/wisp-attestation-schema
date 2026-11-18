@@ -25,6 +25,8 @@ export {
   type EventLogEntry,
   type AttestationInfo,
   type AttestationResponse,
+  type UnsignedAttestationResponse,
+  type BoundVerifyParams,
   type ExpectedPinSet,
   type HardwarePolicy,
   type QuoteVerification,
