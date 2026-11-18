@@ -751,6 +751,17 @@ describe("verifyAttestation with a caller-supplied report data binding", () => {
     expect(f.deps.verifyQuote).toHaveBeenCalledOnce();
   });
 
+  it("fails for the same response when the caller passes no binding", async () => {
+    const f = buildBoundFixture();
+    const { reportDataBinding: _b, ...unbound } = f.params;
+    // The types forbid this call; a caller that drops the binding at runtime
+    // must still not get an unsigned response verified.
+    const result = await verifyAttestation(unbound as unknown as VerifyParams, f.deps);
+
+    expect(result.status).toBe(AttestationStatus.Failed);
+    expect(result.signerBound).toBe(false);
+  });
+
   it("fails with ReportDataMismatch, before the quote verifier, when report_data[0..32] differs", async () => {
     const f = buildBoundFixture();
     f.params.reportDataBinding = f.binding.map((b, i) => (i === 31 ? b ^ 0x01 : b));
