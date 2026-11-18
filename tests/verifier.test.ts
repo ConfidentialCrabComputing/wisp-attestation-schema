@@ -13,6 +13,7 @@ import {
   AttestationStatus,
   AttestationFailureReason,
   type AttestationResponse,
+  type BoundVerifyParams,
   type ExpectedPinSet,
   type EventLogEntry,
   type DcapQvlWithCollateral,
@@ -717,5 +718,85 @@ describe("verifyAttestation", () => {
       expect(result.status).toBe(AttestationStatus.Failed);
       expect(js_get_collateral).not.toHaveBeenCalled();
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Caller-supplied report data binding: the quote carries a value the caller can
+// compute (an Embed handshake's key hash) in report_data[0..32], and the
+// response has no signing_address or session_sig.
+// ---------------------------------------------------------------------------
+
+describe("verifyAttestation with a caller-supplied report data binding", () => {
+  function buildBoundFixture() {
+    const f = buildFixture();
+    const binding = Uint8Array.from({ length: 32 }, (_, i) => 0xc0 + i);
+    const { signing_address: _a, session_sig: _s, ...response } = f.params.response;
+    response.quote = patchQuoteBody(response.quote, (body) => {
+      Buffer.from(binding).copy(body, 520);
+    });
+    const params: BoundVerifyParams = { ...f.params, response, reportDataBinding: binding };
+    return { ...f, params, binding };
+  }
+
+  it("verifies a quote whose report_data[0..32] equals it, without signing_address and session_sig", async () => {
+    const f = buildBoundFixture();
+    const result = await verifyAttestation(f.params, f.deps);
+
+    expect(result.reason).toBeUndefined();
+    expect(result.status).toBe(AttestationStatus.Verified);
+    expect(result.nonceEchoed).toBe(true);
+    expect(result.signerBound).toBe(false);
+    expect(result.measurements.appId).toBe(f.appId);
+    expect(f.deps.verifyQuote).toHaveBeenCalledOnce();
+  });
+
+  it("fails with ReportDataMismatch, before the quote verifier, when report_data[0..32] differs", async () => {
+    const f = buildBoundFixture();
+    f.params.reportDataBinding = f.binding.map((b, i) => (i === 31 ? b ^ 0x01 : b));
+    const result = await verifyAttestation(f.params, f.deps);
+
+    expect(result.status).toBe(AttestationStatus.Failed);
+    expect(result.failureReason).toBe(AttestationFailureReason.ReportDataMismatch);
+    expect(result.reason).toBe("report_data_mismatch");
+    expect(result.nonceEchoed).toBe(true);
+    expect(f.deps.verifyQuote).not.toHaveBeenCalled();
+  });
+
+  it("fails with ReportDataMismatch for a proxy quote, however validly signed", async () => {
+    const f = buildFixture();
+    const result = await verifyAttestation(
+      { ...f.params, reportDataBinding: Uint8Array.from({ length: 32 }, (_, i) => 0xc0 + i) },
+      f.deps,
+    );
+    expect(result.failureReason).toBe(AttestationFailureReason.ReportDataMismatch);
+  });
+
+  it.each([
+    ["a prefix of the report data", (b: Uint8Array) => b.subarray(0, 31)],
+    ["empty", () => new Uint8Array(0)],
+    ["the whole 64-byte report data", (b: Uint8Array) => Uint8Array.from([...b, ...b])],
+    ["hex text instead of bytes", (b: Uint8Array) => Buffer.from(b).toString("hex")],
+    ["null", () => null],
+  ])("fails with ReportDataMismatch when the binding is %s", async (_label, wrong) => {
+    const f = buildBoundFixture();
+    f.params.reportDataBinding = wrong(f.binding) as Uint8Array;
+    const result = await verifyAttestation(f.params, f.deps);
+    expect(result.status).toBe(AttestationStatus.Failed);
+    expect(result.failureReason).toBe(AttestationFailureReason.ReportDataMismatch);
+  });
+
+  it("still checks the nonce", async () => {
+    const f = buildBoundFixture();
+    f.params.nonce = "ff".repeat(32);
+    const result = await verifyAttestation(f.params, f.deps);
+    expect(result.failureReason).toBe(AttestationFailureReason.NonceMismatch);
+  });
+
+  it("still checks the pinned identity", async () => {
+    const f = buildBoundFixture();
+    f.params.expected = [{ ...f.params.expected[0], appId: "00".repeat(20) }];
+    const result = await verifyAttestation(f.params, f.deps);
+    expect(result.failureReason).toBe(AttestationFailureReason.MeasurementMismatch);
   });
 });

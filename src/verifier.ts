@@ -60,6 +60,8 @@ export enum AttestationFailureReason {
   MalformedQuote = "malformed_quote",
   NonceMismatch = "nonce_mismatch",
   SignerMismatch = "signer_mismatch",
+  /** `report_data[0..32]` is not the binding the caller supplied. */
+  ReportDataMismatch = "report_data_mismatch",
   BadSignature = "bad_signature",
   TcbOutdated = "tcb_outdated",
   DebugMode = "debug_mode",
@@ -104,7 +106,10 @@ export interface AttestationResult {
     mrtd: string;
   };
   nonceEchoed: boolean;
-  /** session_sig recovered to the attested address (Decision C). */
+  /**
+   * session_sig recovered to the attested address (Decision C). Always false
+   * under a caller-supplied report data binding, which has no signer.
+   */
   signerBound: boolean;
   /** only when Decision D (TLS-in-TD) is live. */
   tlsCertBound?: boolean;
@@ -187,6 +192,28 @@ export interface VerifyParams {
   /** allowed TCB statuses (Decision F); defaults to `UpToDate` only. */
   tcbPolicy?: string[];
   hardwarePolicy?: HardwarePolicy;
+  /** Never set here: its presence selects {@link BoundVerifyParams}. */
+  reportDataBinding?: undefined;
+}
+
+/**
+ * A response whose quote binds a value the caller computes itself (an Embed
+ * handshake's key hash), so it has no signer to recover.
+ */
+export type UnsignedAttestationResponse = Omit<
+  AttestationResponse,
+  "signing_address" | "session_sig"
+>;
+
+/**
+ * The caller-supplied binding mode: `report_data[0..32]` must equal
+ * {@link reportDataBinding}, in place of the proxy's signer check. A verified
+ * result carries `signerBound: false`.
+ */
+export interface BoundVerifyParams extends Omit<VerifyParams, "response" | "reportDataBinding"> {
+  response: UnsignedAttestationResponse;
+  /** exactly 32 bytes, compared with `report_data[0..32]`. */
+  reportDataBinding: Uint8Array;
 }
 
 export interface VerifierDeps {
@@ -367,7 +394,7 @@ export function pendingAttestation(
 // ---------------------------------------------------------------------------
 
 export async function verifyAttestation(
-  params: VerifyParams,
+  params: VerifyParams | BoundVerifyParams,
   deps: VerifierDeps,
 ): Promise<AttestationResult> {
   const { response, nonce, expected } = params;
@@ -416,32 +443,47 @@ export async function verifyAttestation(
       });
     }
 
-    // --- Step 2: signer binding (T4) --------------------------------------
-    const addr = norm(response.signing_address);
-    const addrBytes = hexOrEmpty(addr);
-    // right-aligned (ABI word): 12 zero bytes ‖ 20-byte address
-    const bindsAddress =
-      addrBytes.length === 20 &&
-      equalBytes(reportData.subarray(0, 32), concatBytes(new Uint8Array(12), addrBytes));
-
+    // --- Step 2: report_data[0..32] binding (T4) --------------------------
     let signerBound = false;
-    if (bindsAddress) {
-      try {
-        const bindHash = sha256(concatBytes(utf8ToBytes(BIND_PREFIX), nonceBytes));
-        const recovered = recoverAddress(response.session_sig, bindHash);
-        signerBound = recovered === addr;
-      } catch {
-        signerBound = false;
+    if (params.reportDataBinding !== undefined) {
+      // The caller's own 32 bytes, in place of the signer check.
+      const binding = params.reportDataBinding;
+      if (
+        !(binding instanceof Uint8Array) ||
+        binding.length !== 32 ||
+        !equalBytes(reportData.subarray(0, 32), binding)
+      ) {
+        return fail(AttestationFailureReason.ReportDataMismatch, {
+          nonceEchoed: true,
+          signerBound: false,
+        });
+      }
+    } else {
+      const addr = norm(params.response.signing_address);
+      const addrBytes = hexOrEmpty(addr);
+      // right-aligned (ABI word): 12 zero bytes ‖ 20-byte address
+      const bindsAddress =
+        addrBytes.length === 20 &&
+        equalBytes(reportData.subarray(0, 32), concatBytes(new Uint8Array(12), addrBytes));
+
+      if (bindsAddress) {
+        try {
+          const bindHash = sha256(concatBytes(utf8ToBytes(BIND_PREFIX), nonceBytes));
+          const recovered = recoverAddress(params.response.session_sig, bindHash);
+          signerBound = recovered === addr;
+        } catch {
+          signerBound = false;
+        }
+      }
+      if (!signerBound) {
+        return fail(AttestationFailureReason.SignerMismatch, {
+          nonceEchoed: true,
+          signerBound: false,
+        });
       }
     }
-    if (!signerBound) {
-      return fail(AttestationFailureReason.SignerMismatch, {
-        nonceEchoed: true,
-        signerBound: false,
-      });
-    }
 
-    const flags = { nonceEchoed: true, signerBound: true };
+    const flags = { nonceEchoed: true, signerBound };
 
     // --- Step 3: Intel signature + TCB (T1) -------------------------------
     let tcb: AttestationResult["tcb"];
@@ -570,7 +612,7 @@ export async function verifyAttestation(
       tcb,
       expected: pinToExpected(matched),
       nonceEchoed: true,
-      signerBound: true,
+      signerBound,
       quoteFingerprint: hex(sha256(quoteBytes)).slice(0, 16),
     };
   } catch (err) {
