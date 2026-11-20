@@ -10,6 +10,7 @@ const SHARED = [
   "tests/document.test.ts",
   "tests/errors.test.ts",
   "tests/dcap.test.ts",
+  "tests/dcap-abort.test.ts",
 ];
 
 export default defineConfig({

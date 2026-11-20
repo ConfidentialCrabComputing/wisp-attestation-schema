@@ -179,9 +179,13 @@ export interface QuoteVerification {
 
 /**
  * Injected Intel signature + TCB check. MUST reject (throw) when the quote's
- * Intel/TDX signature is invalid; otherwise resolve with the TCB status.
+ * Intel/TDX signature is invalid; otherwise resolve with the TCB status. An
+ * aborted `signal` ends the check with its reason and starts no later step.
  */
-export type QuoteVerifyFn = (rawQuote: Uint8Array) => Promise<QuoteVerification>;
+export type QuoteVerifyFn = (
+  rawQuote: Uint8Array,
+  signal?: AbortSignal,
+) => Promise<QuoteVerification>;
 
 export interface VerifyParams {
   response: AttestationResponse;
