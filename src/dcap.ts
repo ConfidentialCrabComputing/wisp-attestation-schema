@@ -70,7 +70,8 @@ export function makeQuoteVerifier(
   collateral: unknown,
   now: () => Date = () => new Date(),
 ): QuoteVerifyFn {
-  return async (rawQuote: Uint8Array): Promise<QuoteVerification> => {
+  return async (rawQuote: Uint8Array, signal?: AbortSignal): Promise<QuoteVerification> => {
+    signal?.throwIfAborted();
     const nowSecs = BigInt(Math.floor(now().getTime() / 1000));
     // js_verify throws on an invalid signature; let it propagate so the verifier
     // maps it to `bad_signature`.
@@ -92,10 +93,27 @@ export function makeCollateralVerifier(
   pccsUrl: string,
   now: () => Date = () => new Date(),
 ): QuoteVerifyFn {
-  return async (rawQuote: Uint8Array): Promise<QuoteVerification> => {
-    const collateralJson = await fetchCollateralJson(qvl, pccsUrl, rawQuote);
-    return makeQuoteVerifier(qvl, collateralJson, now)(rawQuote);
+  return async (rawQuote: Uint8Array, signal?: AbortSignal): Promise<QuoteVerification> => {
+    const collateralJson = await fetchCollateralJson(qvl, pccsUrl, rawQuote, signal);
+    return makeQuoteVerifier(qvl, collateralJson, now)(rawQuote, signal);
   };
+}
+
+/**
+ * Start `work` unless `signal` already aborted, then settle with it, or with the
+ * signal's reason as soon as it aborts. Only the wait stops: work already started
+ * runs on, which for the WASM load is what the next quote reuses.
+ */
+function unlessAborted<T>(work: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work();
+  if (signal.aborted) return Promise.reject(signal.reason);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    new Promise<T>((run) => run(work()))
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", onAbort));
+  });
 }
 
 /**
@@ -104,7 +122,8 @@ export function makeCollateralVerifier(
  * asked for; its result is shared, and a failure is not — a transient one
  * (EMFILE, a dropped request) must not fail every later verification. The
  * failure leaves as a {@link VerifierLoadError}, a setup fault rather than a
- * signature verdict.
+ * signature verdict. An aborted signal stops the wait for the load, and no
+ * collateral fetch starts once it aborted.
  */
 export function lazyDcapVerifyQuote(
   init: () => Promise<DcapQvlWithCollateral>,
@@ -115,8 +134,8 @@ export function lazyDcapVerifyQuote(
       loading = null;
       throw new VerifierLoadError(err);
     }));
-  return (pccsUrl) => async (rawQuote) =>
-    makeCollateralVerifier(await load(), pccsUrl)(rawQuote);
+  return (pccsUrl) => async (rawQuote, signal) =>
+    makeCollateralVerifier(await unlessAborted(load, signal), pccsUrl)(rawQuote, signal);
 }
 
 /**
@@ -133,11 +152,14 @@ export function lazyDcapVerifyQuote(
  * and the retry together, so a stalled connection fails the cycle rather than
  * wedging the caller's in-flight slot forever. The budget cannot cancel the work
  * — the wasm-bindgen promise takes no `AbortSignal` — it only stops the wait.
+ * The caller's `signal` does the same: an abort stops the wait with its reason
+ * and starts no pause and no retry; only a request already in flight runs on.
  */
 async function fetchCollateralJson(
   qvl: DcapQvlWithCollateral,
   pccsUrl: string,
   rawQuote: Uint8Array,
+  signal?: AbortSignal,
 ): Promise<string> {
   const host = pccsHost(pccsUrl);
   let expired = false;
@@ -156,8 +178,12 @@ async function fetchCollateralJson(
 
   const attempt = async (): Promise<unknown> => {
     try {
-      return await Promise.race([qvl.js_get_collateral(pccsUrl, rawQuote), budget]);
+      return await unlessAborted(
+        () => Promise.race([qvl.js_get_collateral(pccsUrl, rawQuote), budget]),
+        signal,
+      );
     } catch (err) {
+      signal?.throwIfAborted();
       throw isCollateralFetchError(err) ? err : new CollateralFetchError(host, err);
     }
   };
@@ -168,12 +194,16 @@ async function fetchCollateralJson(
   const pause = async (): Promise<void> => {
     let nap: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([
-        new Promise<void>((resolve) => {
-          nap = setTimeout(resolve, retryDelayMs());
-        }),
-        budget,
-      ]);
+      await unlessAborted(
+        () =>
+          Promise.race([
+            new Promise<void>((resolve) => {
+              nap = setTimeout(resolve, retryDelayMs());
+            }),
+            budget,
+          ]),
+        signal,
+      );
     } finally {
       clearTimeout(nap);
     }
