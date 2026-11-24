@@ -35,32 +35,75 @@ The agent-only fetch path (`fetchSignedExpected`, the root-of-trust constants) a
 the agent runtime helpers (`activePinSets`, `loadExpectedPins`, `TeeMode`) stay in
 wisp-agent — they are **not** part of this package.
 
+## Quote verifier
+
+`loadDcapVerifyQuote(pccsUrl)` verifies a quote with `@phala/dcap-qvl` (pinned
+exactly), Phala's pure-JavaScript port of Intel's DCAP verifier. It checks the
+quote and QE report signatures, the QE Identity (its signature, MRSIGNER,
+ISVPRODID and ISVSVN), the PCK certificate chain against the PCK CRL and the root
+CA CRL, and the TCB status. A revoked certificate or a `Revoked` TCB throws, so
+it reads as `bad_signature`. The verifier refuses debug TDs itself.
+
+- **Collateral.** For a PCCS URL `<base>/tdx/certification/v4`, it requests
+  `<base>/sgx/certification/v4/pckcrl?ca=<processor|platform>&encoding=der`,
+  `<base>/tdx/certification/v4/tcb?fmspc=…`,
+  `<base>/tdx/certification/v4/qe/identity?update=standard` and
+  `<base>/sgx/certification/v4/rootcacrl` (hex text). When the root CA CRL path
+  fails, the package fetches Intel's CRL URL from the root certificate instead,
+  which a browser page usually cannot reach. One 12-second budget covers the
+  fetch and its single retry; the caller's `AbortSignal` and the budget both
+  abort the request in flight.
+- **Time.** It verifies at the later of the device clock and the newest date
+  Intel signed into the collateral (TCB Info and QE Identity `issueDate`, CRL
+  `thisUpdate`). Intel reissues these every day, so a device clock a few minutes
+  slow would otherwise refuse fresh collateral. Each of these dates is covered by
+  a signature the verifier checks, and a later time only makes the expiry checks
+  stricter. Collateral whose dates cannot be read is refused, never checked at
+  device time.
+- **Quotes.** The verifier reads TDX v4 offsets, so any other quote (TDX v5,
+  SGX) is `malformed_quote` before any check.
+
+### Migrating to 0.4.0
+
+- Use `loadDcapVerifyQuote(pccsUrl)`. A consumer that builds its own verifier
+  module for `makeCollateralVerifier` must now give `@phala/dcap-qvl` itself
+  (`verify`, `getCollateral`, `Quote`, `intel`), not the `dcap-qvl` WASM module
+  (`js_verify`, `js_get_collateral`). There is no `.wasm` asset to ship, so a
+  single-executable build no longer embeds one.
+- A synthetic quote in a test must carry a TDX v4 header: `version` 4 as a u16
+  LE at byte 0 and `tee_type` 0x81 as a u32 LE at byte 4. Anything else is
+  `malformed_quote`.
+- The PCCS must serve the PCK CRL and root CA CRL paths (pins-worker does).
+
 ## Browser build
 
 The same import resolves, under the `browser` export condition (Vite, webpack,
-esbuild with `platform: "browser"`), to `dist/browser.js`: the same surface, with
-nothing from `node:*`. Only `loadDcapVerifyQuote` differs. It fetches the
-dcap-qvl glue and its ~750 KB `.wasm` on the first verification, never with the
-page, from the URL the bundler emits the asset at. A bundler that does not
-handle `new URL("…", import.meta.url)` assets is not supported.
+esbuild with `platform: "browser"`), to `dist/browser.js`: the same surface,
+with nothing from `node:*`. The verifier is imported on the first verification,
+so a bundler emits it as its own chunk that the page does not load until then.
+It is CommonJS; its `"browser": {"crypto": false}` field makes a bundler leave
+Node's `crypto` out, and it then verifies with `elliptic` and `asn1.js`. There is
+no WebAssembly, so the page's CSP needs no `'wasm-unsafe-eval'`, only the PCCS
+origin in `connect-src`.
 
-In a page, dcap-qvl fetches the collateral (`/tcb`, `/qe/identity`) from the
-`pccsUrl` with the browser's `fetch` and reads its issuer chain from response
-headers. Those headers are not CORS-safelisted, so a cross-origin PCCS must send,
-besides `Access-Control-Allow-Origin`:
+The verifier reads issuer chains from response headers. Those headers are not
+CORS-safelisted, so a cross-origin PCCS must send, besides
+`Access-Control-Allow-Origin`:
 
 ```
-Access-Control-Expose-Headers: TCB-Info-Issuer-Chain, SGX-TCB-Info-Issuer-Chain, SGX-Enclave-Identity-Issuer-Chain
+Access-Control-Expose-Headers: TCB-Info-Issuer-Chain, SGX-TCB-Info-Issuer-Chain, SGX-Enclave-Identity-Issuer-Chain, SGX-PCK-CRL-Issuer-Chain
 ```
 
 Without it the headers read as null and every verification fails to fetch
-collateral. The page's CSP also needs `'wasm-unsafe-eval'` in `script-src` and the
-PCCS origin in `connect-src`.
+collateral.
 
 Both builds are tested on the same suites: `pnpm test` runs them under Node and
-in headless Chromium (Playwright; `pnpm exec playwright install chromium` once).
+in headless Chromium (Playwright; `pnpm exec playwright install chromium` once),
+and builds the browser entry for production to check the verifier's chunk.
 `tests/fixtures/recorded-quote.json` is a real TDX quote with the PCCS responses
-recorded for it on 2026-11-17, replayed offline; the tests pin their clock to it.
+recorded for it on 2026-11-24 (the PCK CRL as base64 DER), replayed offline:
+any request that was not recorded fails. The tests pin their clock to it.
+`pnpm test:coverage` checks at least 80% coverage.
 
 ## The signing convention (byte-exact)
 

@@ -37,9 +37,13 @@ describe("the browser entry", () => {
     expect([...externalImports("browser.ts")].filter(isNodeBuiltin)).toEqual([]);
   });
 
-  it("is checked by a walk that does find the Node entry's built-ins", () => {
-    expect([...externalImports("index.ts")].filter(isNodeBuiltin)).toEqual(
-      expect.arrayContaining(["node:fs/promises", "node:module"]),
+  it("is checked by a walk that does find a Node built-in", () => {
+    expect([...externalImports(fileURLToPath(import.meta.url))].filter(isNodeBuiltin)).toEqual(
+      expect.arrayContaining(["node:fs", "node:module"]),
     );
+  });
+
+  it("reaches no Node built-in from the Node entry either, since the verifier is pure JavaScript", () => {
+    expect([...externalImports("index.ts")].filter(isNodeBuiltin)).toEqual([]);
   });
 });

@@ -4,3 +4,4 @@ dist
 *.log
 .vitest-attachments
 __screenshots__
+coverage

@@ -236,6 +236,8 @@ export const DEFAULT_TCB_POLICY: readonly string[] = ["UpToDate"];
 
 const HEADER_LEN = 48;
 const BODY_LEN = 584;
+const QUOTE_VERSION_TDX_V4 = 4;
+const TEE_TYPE_TDX = 0x81;
 
 const OFF = {
   tdAttributes: [120, 128],
@@ -397,6 +399,12 @@ export function pendingAttestation(
 // The verifier
 // ---------------------------------------------------------------------------
 
+/**
+ * Verify an attestation, cheapest checks first. The quote offsets are a TDX v4
+ * quote's (`version` u16 LE at 0 is 4, `tee_type` u32 LE at 4 is 0x81). The
+ * quote verifier also accepts v5 and SGX quotes, whose bodies differ, so any
+ * other quote is `malformed_quote` before any check.
+ */
 export async function verifyAttestation(
   params: VerifyParams | BoundVerifyParams,
   deps: VerifierDeps,
@@ -425,7 +433,12 @@ export async function verifyAttestation(
   try {
     // --- Decode + parse the quote body ------------------------------------
     const quoteBytes = decodeQuote(response.quote);
-    if (quoteBytes.length < HEADER_LEN + BODY_LEN) {
+    const header = new DataView(quoteBytes.buffer, quoteBytes.byteOffset, quoteBytes.byteLength);
+    if (
+      quoteBytes.length < HEADER_LEN + BODY_LEN ||
+      header.getUint16(0, true) !== QUOTE_VERSION_TDX_V4 ||
+      header.getUint32(4, true) !== TEE_TYPE_TDX
+    ) {
       return fail(AttestationFailureReason.MalformedQuote, {
         nonceEchoed: false,
         signerBound: false,

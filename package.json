@@ -1,7 +1,7 @@
 {
   "name": "@confidentialcrabcomputing/attestation-schema",
-  "version": "0.3.1",
-  "description": "Shared trust core for Wisp attestation: the expected-pins document schema, Ed25519 signed-envelope verification, and the TDX quote verifier (dcap-qvl), consumed by wisp-agent (runtime enforcement) and wisp-proxy (signer + pin bootstrap).",
+  "version": "0.4.0",
+  "description": "Shared trust core for Wisp attestation: the expected-pins document schema, Ed25519 signed-envelope verification, and the TDX quote verifier (@phala/dcap-qvl), consumed by wisp-agent (runtime enforcement) and wisp-proxy (signer + pin bootstrap).",
   "license": "UNLICENSED",
   "type": "module",
   "main": "./dist/index.js",
@@ -19,18 +19,22 @@
   "scripts": {
     "build": "tsc",
     "test": "vitest run",
+    "test:coverage": "vitest run --project node --coverage",
     "test:watch": "vitest",
     "prepublishOnly": "pnpm build && pnpm test"
   },
   "dependencies": {
     "@noble/curves": "^2.2.0",
     "@noble/hashes": "^2.2.0",
-    "dcap-qvl": "0.2.6",
+    "@peculiar/asn1-schema": "2.11.1",
+    "@peculiar/asn1-x509": "2.11.1",
+    "@phala/dcap-qvl": "0.7.3",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^25.2.3",
     "@vitest/browser-playwright": "4.1.12",
+    "@vitest/coverage-v8": "4.1.12",
     "buffer": "6.0.3",
     "playwright": "^1.65.1",
     "typescript": "^5.9.3",

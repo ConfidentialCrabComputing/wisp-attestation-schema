@@ -1,18 +1,19 @@
 /**
  * The caller's signal on the quote check: once it aborts, the check ends with
- * its reason and no later stage starts (WASM load, collateral request, retry
- * pause, retry, `js_verify`). Only a collateral request already in flight runs
- * on, since the wasm-bindgen promise cannot be cancelled.
+ * its reason and no later stage starts (verifier load, collateral request, retry
+ * pause, retry, `verify`). A collateral request already in flight is aborted
+ * with the same reason.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { COLLATERAL_RETRY_DELAY_MS } from "../src/collateral-fetch.js";
 import {
-  COLLATERAL_RETRY_DELAY_MS,
   lazyDcapVerifyQuote,
   makeCollateralVerifier,
   makeQuoteVerifier,
   type DcapQvlWithCollateral,
 } from "../src/dcap.js";
 import { isCollateralFetchError } from "../src/errors.js";
+import { collateral as fakeCollateral, quoteParser } from "./helpers/collateral.js";
 
 const quote = Uint8Array.from([7, 7, 7]);
 const PCCS = "https://pccs.example/tdx/certification/v4";
@@ -32,11 +33,11 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function qvl(getCollateral: () => Promise<unknown>) {
-  const js_get_collateral = vi.fn(getCollateral);
-  const js_verify = vi.fn(() => ({ status: "UpToDate" }));
-  const module: DcapQvlWithCollateral = { js_get_collateral, js_verify };
-  return { module, js_get_collateral, js_verify };
+function qvl(fetchCollateral: DcapQvlWithCollateral["getCollateral"]) {
+  const getCollateral = vi.fn(fetchCollateral);
+  const verify = vi.fn(() => ({ status: "UpToDate" }));
+  const module: DcapQvlWithCollateral = { ...quoteParser, getCollateral, verify };
+  return { module, getCollateral, verify };
 }
 
 function outcomeOf(checking: Promise<unknown>) {
@@ -78,16 +79,16 @@ afterEach(() => {
 });
 
 describe("the caller's signal on the quote check", () => {
-  it("starts no WASM load once it aborted", async () => {
-    const init = vi.fn(async () => qvl(async () => ({})).module);
+  it("starts no verifier load once it aborted", async () => {
+    const init = vi.fn(async () => qvl(async () => fakeCollateral()).module);
     const check = lazyDcapVerifyQuote(init)(PCCS);
     await expect(check(quote, aborted())).rejects.toBe(stopped);
     expect(init).not.toHaveBeenCalled();
   });
 
-  it("stops waiting for the WASM load at the abort", async () => {
+  it("stops waiting for the verifier load at the abort", async () => {
     const loading = deferred<DcapQvlWithCollateral>();
-    const fake = qvl(async () => ({}));
+    const fake = qvl(async () => fakeCollateral());
     const controller = new AbortController();
     const check = lazyDcapVerifyQuote(() => loading.promise)(PCCS);
     const checking = check(quote, controller.signal);
@@ -95,30 +96,43 @@ describe("the caller's signal on the quote check", () => {
     await expect(checking).rejects.toBe(stopped);
     loading.resolve(fake.module);
     await vi.advanceTimersByTimeAsync(0);
-    expect(fake.js_get_collateral).not.toHaveBeenCalled();
+    expect(fake.getCollateral).not.toHaveBeenCalled();
+  });
+
+  it("ends with its reason, not a parse error, when it aborted before an unreadable quote", async () => {
+    const fake = qvl(async () => fakeCollateral());
+    const module = {
+      ...fake.module,
+      Quote: {
+        parse: () => {
+          throw new Error("Unsupported cert type");
+        },
+      },
+    };
+    await expect(makeCollateralVerifier(module, PCCS)(quote, aborted())).rejects.toBe(stopped);
   });
 
   it("starts no collateral request once it aborted", async () => {
-    const fake = qvl(async () => ({}));
+    const fake = qvl(async () => fakeCollateral());
     const check = makeCollateralVerifier(fake.module, PCCS);
     await expect(check(quote, aborted())).rejects.toBe(stopped);
-    expect(fake.js_get_collateral).not.toHaveBeenCalled();
+    expect(fake.getCollateral).not.toHaveBeenCalled();
   });
 
-  it("stops waiting for a collateral request in flight and runs no js_verify after it", async () => {
-    const collateral = deferred<unknown>();
+  it("stops waiting for a collateral request in flight and runs no verify after it", async () => {
+    const collateral = deferred<ReturnType<typeof fakeCollateral>>();
     const fake = qvl(() => collateral.promise);
     const controller = new AbortController();
     const check = lazyDcapVerifyQuote(async () => fake.module)(PCCS);
     const outcome = outcomeOf(check(quote, controller.signal));
     await vi.advanceTimersByTimeAsync(0);
-    expect(fake.js_get_collateral).toHaveBeenCalledTimes(1);
+    expect(fake.getCollateral).toHaveBeenCalledTimes(1);
     controller.abort(stopped);
     await vi.advanceTimersByTimeAsync(0);
     expect(outcome).toEqual({ value: stopped, settled: true });
-    collateral.resolve({ fmspc: "00906ed50000" });
+    collateral.resolve(fakeCollateral());
     await vi.advanceTimersByTimeAsync(0);
-    expect(fake.js_verify).not.toHaveBeenCalled();
+    expect(fake.verify).not.toHaveBeenCalled();
   });
 
   it("arms no retry pause and leaves no listener when it aborts during a refused first request", async () => {
@@ -150,12 +164,12 @@ describe("the caller's signal on the quote check", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(outcome).toEqual({ value: stopped, settled: true });
     await vi.advanceTimersByTimeAsync(2 * COLLATERAL_RETRY_DELAY_MS);
-    expect(fake.js_get_collateral).toHaveBeenCalledTimes(1);
+    expect(fake.getCollateral).toHaveBeenCalledTimes(1);
   });
 
   it("ends with the signal's reason, not a collateral error, when it aborts during the retry", async () => {
     const controller = new AbortController();
-    const retry = deferred<unknown>();
+    const retry = deferred<ReturnType<typeof fakeCollateral>>();
     let requests = 0;
     const fake = qvl(async () => {
       requests += 1;
@@ -184,29 +198,59 @@ describe("the caller's signal on the quote check", () => {
     expect(listeners.added).toBe(listeners.removed);
   });
 
-  it("runs no js_verify when it aborts once the collateral arrived", async () => {
+  it("runs no verify when it aborts as the collateral arrives", async () => {
     const controller = new AbortController();
-    const collateral = {
-      toJSON: () => {
-        controller.abort(stopped);
-        return { fmspc: "00906ed50000" };
-      },
-    };
-    const fake = qvl(async () => collateral);
+    const fake = qvl(async () => {
+      controller.abort(stopped);
+      return fakeCollateral();
+    });
     const check = makeCollateralVerifier(fake.module, PCCS);
     await expect(check(quote, controller.signal)).rejects.toBe(stopped);
-    expect(fake.js_verify).not.toHaveBeenCalled();
+    expect(fake.verify).not.toHaveBeenCalled();
   });
 
-  it("runs no js_verify in makeQuoteVerifier once it aborted", async () => {
-    const js_verify = vi.fn(() => ({ status: "UpToDate" }));
-    const check = makeQuoteVerifier({ js_verify }, "{}");
+  it("aborts the collateral request in flight with its reason", async () => {
+    const controller = new AbortController();
+    const fake = qvl(() => new Promise(() => {}));
+    const check = makeCollateralVerifier(fake.module, PCCS);
+    const outcome = outcomeOf(check(quote, controller.signal));
+    await vi.advanceTimersByTimeAsync(0);
+    const { signal, timeoutMs } = fake.getCollateral.mock.calls[0][2];
+    expect(timeoutMs).toBe(0);
+    expect(signal?.aborted).toBe(false);
+    controller.abort(stopped);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(signal?.aborted).toBe(true);
+    expect(signal?.reason).toBe(stopped);
+    expect(outcome).toEqual({ value: stopped, settled: true });
+  });
+
+  it("hands no signal to the package where AbortSignal.any is missing, and still stops waiting at the abort", async () => {
+    const any = Object.getOwnPropertyDescriptor(AbortSignal, "any")!;
+    Object.defineProperty(AbortSignal, "any", { value: undefined, configurable: true });
+    try {
+      const controller = new AbortController();
+      const fake = qvl(() => new Promise(() => {}));
+      const outcome = outcomeOf(makeCollateralVerifier(fake.module, PCCS)(quote, controller.signal));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fake.getCollateral.mock.calls[0][2]).toEqual({ signal: undefined, timeoutMs: 0 });
+      controller.abort(stopped);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(outcome).toEqual({ value: stopped, settled: true });
+    } finally {
+      Object.defineProperty(AbortSignal, "any", any);
+    }
+  });
+
+  it("runs no verify in makeQuoteVerifier once it aborted", async () => {
+    const verify = vi.fn(() => ({ status: "UpToDate" }));
+    const check = makeQuoteVerifier({ verify }, fakeCollateral());
     await expect(check(quote, aborted())).rejects.toBe(stopped);
-    expect(js_verify).not.toHaveBeenCalled();
+    expect(verify).not.toHaveBeenCalled();
   });
 
   it("changes nothing without a signal", async () => {
-    const fake = qvl(async () => ({ fmspc: "00906ed50000" }));
+    const fake = qvl(async () => fakeCollateral());
     const check = lazyDcapVerifyQuote(async () => fake.module)(PCCS);
     expect(await check(quote)).toEqual({ status: "UpToDate", advisoryIds: [] });
   });

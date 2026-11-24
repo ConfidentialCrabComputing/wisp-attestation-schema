@@ -1,22 +1,19 @@
 import { describe, it, expect, vi } from "vitest";
+import { lazyDcapVerifyQuote } from "../src/dcap.js";
+import { isVerifierLoadError, VerifierLoadError } from "../src/index.js";
 
-const readFile = vi.fn(async () => {
-  throw new Error("EMFILE: too many open files");
-});
-vi.mock("node:fs/promises", () => ({ readFile }));
-
-const { loadDcapVerifyQuote } = await import("../src/dcap-runtime.js");
-const { isVerifierLoadError, VerifierLoadError } = await import("../src/index.js");
-
-describe("loadDcapVerifyQuote", () => {
+describe("lazyDcapVerifyQuote", () => {
   it("tags a load failure and retries the load on the next quote", async () => {
-    const verify = loadDcapVerifyQuote("https://pccs.example");
+    const init = vi.fn(async () => {
+      throw new Error("Failed to fetch dynamically imported module");
+    });
+    const verify = lazyDcapVerifyQuote(init)("https://pccs.example");
     const first = await verify(new Uint8Array()).catch((e: unknown) => e);
     expect(isVerifierLoadError(first)).toBe(true);
     expect(first).toBeInstanceOf(VerifierLoadError);
-    expect((first as Error).message).toBe("dcap-qvl failed to load: EMFILE: too many open files");
+    expect((first as Error).message).toBe("dcap-qvl failed to load: Failed to fetch dynamically imported module");
 
     await verify(new Uint8Array()).catch(() => {});
-    expect(readFile).toHaveBeenCalledTimes(2);
+    expect(init).toHaveBeenCalledTimes(2);
   });
 });

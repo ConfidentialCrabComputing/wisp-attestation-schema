@@ -42,7 +42,7 @@ export function isCollateralFetchError(err: unknown): err is CollateralFetchErro
 export const VERIFIER_LOAD_ERROR_CODE = "ERR_VERIFIER_LOAD";
 
 /**
- * The dcap-qvl WASM module could not be loaded. It is awaited through the same
+ * The `@phala/dcap-qvl` module could not be loaded. It is awaited through the same
  * `QuoteVerifyFn` channel as the signature check, so untagged it would read as
  * `bad_signature` — a setup fault reported as a cryptographic verdict.
  */
@@ -82,9 +82,9 @@ function oneLine(text: string): string {
 /**
  * Total conversion of a thrown value into a reason fragment. Every interpolation
  * of a caught value into a user- or support-facing string goes through here:
- * `dcap-qvl` rejects with a wasm-bindgen `JsValue`, not an `Error`, and reading
- * `.message` off one is what produced the `bad_signature: undefined` a support
- * engineer could do nothing with. The result always names something.
+ * a verifier or a transport can reject with a value that is not an `Error`, and
+ * reading `.message` off one is what produced the `bad_signature: undefined` a
+ * support engineer could do nothing with. The result always names something.
  *
  * This is also the *only* place a cause is cut to {@link MAX_CAUSE_LENGTH}: a
  * cause that was already bounded when its error was built — a
