@@ -1,4 +1,4 @@
-/** The public surface both builds share; each entry adds its own WASM loader. */
+/** The public surface both builds share; each entry adds the verifier loader. */
 export {
   ExpectedDocumentSchema,
   parseExpectedDocument,
@@ -40,11 +40,11 @@ export {
   VerifierLoadError,
   isVerifierLoadError,
 } from "./errors.js";
+export { COLLATERAL_TIMEOUT_MS, COLLATERAL_RETRY_DELAY_MS } from "./collateral-fetch.js";
 export {
-  COLLATERAL_TIMEOUT_MS,
-  COLLATERAL_RETRY_DELAY_MS,
   makeQuoteVerifier,
   makeCollateralVerifier,
   type DcapQvl,
   type DcapQvlWithCollateral,
+  type ParsedQuote,
 } from "./dcap.js";

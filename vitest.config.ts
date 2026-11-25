@@ -17,6 +17,11 @@ export default defineConfig({
   test: {
     globals: true,
     passWithNoTests: true,
+    coverage: {
+      provider: "v8",
+      include: ["src/**"],
+      thresholds: { statements: 80, branches: 80, functions: 80, lines: 80 },
+    },
     projects: [
       {
         extends: true,
@@ -24,9 +29,6 @@ export default defineConfig({
       },
       {
         extends: true,
-        // Served as the published package would be: the glue resolves its WASM
-        // by URL, not through a pre-bundled copy.
-        optimizeDeps: { exclude: ["dcap-qvl"] },
         resolve: {
           alias: [
             {

@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 // Test-local, never global: the browser project must still catch a `Buffer`
 // left in src/.
 import { Buffer } from "buffer";
+import { quoteParser } from "./helpers/collateral.js";
 import { sha256 as nobleSha256, sha384 as nobleSha384 } from "@noble/hashes/sha2.js";
 import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
@@ -160,7 +161,8 @@ function buildFixture(): Fixture {
   Buffer.from(nonce, "hex").copy(body, 552);
 
   const header = Buffer.alloc(QUOTE_HEADER_LEN);
-  header[0] = 0x04; // TDX quote version marker
+  header.writeUInt16LE(4, 0);
+  header.writeUInt32LE(0x81, 4);
   const quote = Buffer.concat([header, body]);
 
   const response: AttestationResponse = {
@@ -531,6 +533,22 @@ describe("verifyAttestation", () => {
     expect(result.reason).toBe(AttestationFailureReason.MalformedQuote);
   });
 
+  it.each([
+    ["a TDX v5 quote", 5, 0x81],
+    ["an SGX v3 quote", 3, 0x00],
+    ["a TDX quote of an unknown version", 6, 0x81],
+  ])("fails with MalformedQuote on %s, before any quote check", async (_, version, teeType) => {
+    const f = buildFixture();
+    const quote = Buffer.from(f.params.response.quote, "base64");
+    quote.writeUInt16LE(version, 0);
+    quote.writeUInt32LE(teeType, 4);
+    f.params.response.quote = quote.toString("base64");
+    const result = await verifyAttestation(f.params, f.deps);
+    expect(result.reason).toBe(AttestationFailureReason.MalformedQuote);
+    expect(result.nonceEchoed).toBe(false);
+    expect(f.deps.verifyQuote).not.toHaveBeenCalled();
+  });
+
   it("classifies and names an unexpected throw as VerifierError", async () => {
     const f = buildFixture();
     f.deps.now = () => {
@@ -671,8 +689,9 @@ describe("verifyAttestation", () => {
     try {
       const f = buildFixture();
       const qvl: DcapQvlWithCollateral = {
-        js_get_collateral: () => new Promise<never>(() => {}),
-        js_verify: () => ({ status: "UpToDate" }),
+        ...quoteParser,
+        getCollateral: () => new Promise<never>(() => {}),
+        verify: () => ({ status: "UpToDate" }),
       };
       f.deps.verifyQuote = makeCollateralVerifier(
         qvl,
@@ -709,14 +728,14 @@ describe("verifyAttestation", () => {
     for (const mutate of [replayed, unbound]) {
       const f = buildFixture();
       mutate(f);
-      const js_get_collateral = vi.fn<DcapQvlWithCollateral["js_get_collateral"]>();
+      const getCollateral = vi.fn<DcapQvlWithCollateral["getCollateral"]>();
       f.deps.verifyQuote = makeCollateralVerifier(
-        { js_get_collateral, js_verify: () => ({ status: "UpToDate" }) },
+        { ...quoteParser, getCollateral, verify: () => ({ status: "UpToDate" }) },
         "https://pccs.example/tdx/certification/v4",
       );
       const result = await verifyAttestation(f.params, f.deps);
       expect(result.status).toBe(AttestationStatus.Failed);
-      expect(js_get_collateral).not.toHaveBeenCalled();
+      expect(getCollateral).not.toHaveBeenCalled();
     }
   });
 });
