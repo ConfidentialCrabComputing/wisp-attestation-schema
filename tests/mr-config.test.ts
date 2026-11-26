@@ -64,6 +64,89 @@ describe("mrConfigBindsCompose on the recorded on-chain KMS quote", () => {
     expect(mrConfigBindsCompose(versionOne, appCompose, composeHash, events)).toBe(false);
   });
 
+  // No recorded quote covers these two shapes, so the register is built here
+  // from the document dstack would write (dstack-types `MrConfigV3`).
+  function registerFor(change: (document: Record<string, unknown>) => void): Uint8Array {
+    const payload = (name: string) => events.find((e) => e.event === name)!.event_payload;
+    const compose = JSON.parse(appCompose) as Record<string, string>;
+    const document: Record<string, unknown> = {
+      app_id: payload("app-id"),
+      compose_hash: composeHash,
+      init_script_hashes: [],
+      instance_id: payload("instance-id"),
+      key_provider: compose.key_provider,
+      key_provider_id: compose.key_provider_id,
+      version: 3,
+    };
+    change(document);
+    const digest = createHash("sha256")
+      .update("dstack-mr-config-v3:\0" + JSON.stringify(document))
+      .digest();
+    return new Uint8Array(Buffer.concat([Buffer.of(3), digest, Buffer.alloc(15)]));
+  }
+
+  it("builds the register of the recorded quote from the recorded document", () => {
+    expect(registerFor(() => {})).toEqual(mrConfig);
+  });
+
+  it("derives an absent key provider from the older flags, as dstack does", () => {
+    const cases: [Record<string, unknown>, string][] = [
+      [{ kms_enabled: true, local_key_provider_enabled: true }, "kms"],
+      [{ kms_enabled: false, local_key_provider_enabled: true }, "local"],
+      [{}, "none"],
+    ];
+    for (const [flags, kind] of cases) {
+      const compose = withCompose((c) => {
+        delete c.key_provider;
+        delete c.kms_enabled;
+        delete c.local_key_provider_enabled;
+        Object.assign(c, flags);
+      });
+      for (const other of ["kms", "local", "none"]) {
+        const register = registerFor((d) => (d.key_provider = other));
+        expect(mrConfigBindsCompose(register, compose, composeHash, events)).toBe(other === kind);
+      }
+    }
+    // A key provider that is set wins over the flags.
+    const explicit = withCompose((c) => {
+      c.key_provider = "local";
+      c.kms_enabled = true;
+    });
+    const local = registerFor((d) => (d.key_provider = "local"));
+    expect(mrConfigBindsCompose(local, explicit, composeHash, events)).toBe(true);
+  });
+
+  it("reads a lone init script as a list of one, as dstack does", () => {
+    const hashOf = (s: string) => createHash("sha256").update(s).digest("hex");
+    const one = registerFor((d) => (d.init_script_hashes = [hashOf("echo hi")]));
+    for (const init of ["echo hi", ["echo hi"]]) {
+      const compose = withCompose((c) => (c.init_script = init));
+      expect(mrConfigBindsCompose(one, compose, composeHash, events)).toBe(true);
+    }
+    const other = withCompose((c) => (c.init_script = "echo other"));
+    expect(mrConfigBindsCompose(one, other, composeHash, events)).toBe(false);
+    const none = withCompose((c) => (c.init_script = null));
+    expect(mrConfigBindsCompose(registerFor(() => {}), none, composeHash, events)).toBe(true);
+  });
+
+  it("matches the register dstack-types computes for a lone init script and no key_provider", () => {
+    // Computed by dstack-types at 883ffd1 for the recorded compose without
+    // `key_provider` and with `init_script: "echo hi"`: parsed as `AppCompose`,
+    // then `MrConfigV3::new(.., compose.key_provider(), ..)
+    // .with_init_script_hashes(..).to_tdx_mr_config_id()`.
+    const fromDstack =
+      "03239c7de6d6abdc71b32b17c71681e547e94b30eddfc7dba502f0f0767daf9ed1" + "00".repeat(15);
+    const compose = withCompose((c) => {
+      delete c.key_provider;
+      c.init_script = "echo hi";
+    });
+    const hash = createHash("sha256").update(compose).digest("hex");
+    expect(hash).toBe("302730b0f41a65909aa581b707aa5a836df4c287bb70e382740547064206fc36");
+    const register = new Uint8Array(Buffer.from(fromDstack, "hex"));
+    expect(mrConfigBindsCompose(register, compose, hash, events)).toBe(true);
+    expect(mrConfigBindsCompose(register, appCompose, composeHash, events)).toBe(false);
+  });
+
   it("still accepts the version 1 layout", () => {
     const versionOne = new Uint8Array(48);
     versionOne[0] = 1;

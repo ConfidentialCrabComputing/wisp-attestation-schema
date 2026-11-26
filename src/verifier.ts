@@ -324,21 +324,29 @@ function mrConfigV3Document(
 ): string {
   const compose = JSON.parse(appCompose) as {
     manifest_version?: number | string;
-    key_provider?: string;
+    key_provider?: string | null;
+    kms_enabled?: boolean;
+    local_key_provider_enabled?: boolean;
     key_provider_id?: string;
-    init_script?: string[];
+    init_script?: string | string[] | null;
   };
   const fields: [string, unknown][] = [];
   const appId = eventPayload(events, "app-id");
   if (appId) fields.push(["app_id", appId]);
   fields.push(["compose_hash", composeHash]);
   if (Number(compose.manifest_version) >= 3) {
-    const scripts = compose.init_script ?? [];
+    // dstack reads a lone script as a list of one.
+    const given = compose.init_script ?? [];
+    const scripts = typeof given === "string" ? [given] : given;
     fields.push(["init_script_hashes", scripts.map((s) => hex(sha256(utf8ToBytes(s))))]);
   }
   const instanceId = eventPayload(events, "instance-id");
   if (instanceId) fields.push(["instance_id", instanceId]);
-  fields.push(["key_provider", compose.key_provider]);
+  // Without the field dstack falls back on the older flags (`AppCompose::key_provider`).
+  const keyProvider =
+    compose.key_provider ??
+    (compose.kms_enabled ? "kms" : compose.local_key_provider_enabled ? "local" : "none");
+  fields.push(["key_provider", keyProvider]);
   const keyProviderId = norm(compose.key_provider_id ?? "");
   if (keyProviderId) fields.push(["key_provider_id", keyProviderId]);
   fields.push(["version", 3]);
