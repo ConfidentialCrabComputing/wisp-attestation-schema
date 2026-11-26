@@ -1,6 +1,6 @@
 {
   "name": "@confidentialcrabcomputing/attestation-schema",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Shared trust core for Wisp attestation: the expected-pins document schema, Ed25519 signed-envelope verification, and the TDX quote verifier (@phala/dcap-qvl), consumed by wisp-agent (runtime enforcement) and wisp-proxy (signer + pin bootstrap).",
   "license": "UNLICENSED",
   "type": "module",
