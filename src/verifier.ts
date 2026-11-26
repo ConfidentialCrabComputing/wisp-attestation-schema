@@ -297,6 +297,87 @@ function isAllZero(buf: Uint8Array): boolean {
   return buf.every((b) => b === 0);
 }
 
+const MR_CONFIG_V3_DOMAIN = "dstack-mr-config-v3:";
+
+/** The payload of the last RTMR3 event of this name, lowercase hex without `0x`. */
+function eventPayload(events: EventLogEntry[], name: string): string {
+  let payload = "";
+  for (const e of events) {
+    if (Number(e.imr) === RTMR_INDEX && e.event === name && e.event_payload) {
+      payload = norm(e.event_payload);
+    }
+  }
+  return payload;
+}
+
+/**
+ * The document dstack hashes into a version 3 mr_config_id, rebuilt from the
+ * app compose and the RTMR3 events (dstack-types `MrConfigV3`, in JCS form:
+ * sorted keys, no whitespace, lowercase hex). Empty fields are left out, as
+ * the host leaves them out. A GPU launch adds a `gpu_policy_hash` this does
+ * not rebuild, so its quote is refused.
+ */
+function mrConfigV3Document(
+  appCompose: string,
+  composeHash: string,
+  events: EventLogEntry[],
+): string {
+  const compose = JSON.parse(appCompose) as {
+    manifest_version?: number | string;
+    key_provider?: string;
+    key_provider_id?: string;
+    init_script?: string[];
+  };
+  const fields: [string, unknown][] = [];
+  const appId = eventPayload(events, "app-id");
+  if (appId) fields.push(["app_id", appId]);
+  fields.push(["compose_hash", composeHash]);
+  if (Number(compose.manifest_version) >= 3) {
+    const scripts = compose.init_script ?? [];
+    fields.push(["init_script_hashes", scripts.map((s) => hex(sha256(utf8ToBytes(s))))]);
+  }
+  const instanceId = eventPayload(events, "instance-id");
+  if (instanceId) fields.push(["instance_id", instanceId]);
+  fields.push(["key_provider", compose.key_provider]);
+  const keyProviderId = norm(compose.key_provider_id ?? "");
+  if (keyProviderId) fields.push(["key_provider_id", keyProviderId]);
+  fields.push(["version", 3]);
+  return JSON.stringify(Object.fromEntries(fields));
+}
+
+/**
+ * Whether the quote's mr_config_id binds this app compose, in either layout
+ * dstack writes on TDX:
+ *
+ *   version 1: 0x01 ‖ sha256(app_compose)
+ *   version 3: 0x03 ‖ sha256("dstack-mr-config-v3:" ‖ 0x00 ‖ document)
+ *
+ * dstack 0.6 writes version 3 when the compose pins a key provider id (the
+ * on-chain KMS). Its document also carries the app id, the instance id and
+ * the key provider, so those are bound by the hardware register as well.
+ * `events` must already be replayed against RTMR3.
+ */
+export function mrConfigBindsCompose(
+  mrConfig: Uint8Array,
+  appCompose: string,
+  composeHash: string,
+  events: EventLogEntry[],
+): boolean {
+  if (mrConfig[0] !== 3) {
+    return hex(mrConfig).startsWith("01" + composeHash);
+  }
+  let document: string;
+  try {
+    document = mrConfigV3Document(appCompose, composeHash, events);
+  } catch {
+    return false;
+  }
+  const digest = sha256(
+    concatBytes(utf8ToBytes(MR_CONFIG_V3_DOMAIN), new Uint8Array(1), utf8ToBytes(document)),
+  );
+  return equalBytes(mrConfig, concatBytes(Uint8Array.of(3), digest, new Uint8Array(15)));
+}
+
 function parseEventLog(raw: string | EventLogEntry[]): EventLogEntry[] {
   if (Array.isArray(raw)) return raw;
   try {
@@ -590,10 +671,9 @@ export async function verifyAttestation(
     // --- Step 6: compose-hash recompute -----------------------------------
     const composeHash = hex(sha256(utf8ToBytes(response.info.app_compose)));
     measurements.composeHash = composeHash;
-    const mrConfigPrefix = "01" + composeHash;
     if (
       composeHash !== norm(response.info.compose_hash) ||
-      !hex(mrConfig).startsWith(mrConfigPrefix)
+      !mrConfigBindsCompose(mrConfig, response.info.app_compose, composeHash, events)
     ) {
       return fail(AttestationFailureReason.ComposeHashMismatch, flags, { tcb });
     }
