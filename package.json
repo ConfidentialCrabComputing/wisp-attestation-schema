@@ -1,8 +1,8 @@
 {
-  "name": "@confidentialcrabcomputing/attestation-schema",
-  "version": "0.4.1",
+  "name": "@usewisp/attestation-schema",
+  "version": "0.4.2",
   "description": "Shared trust core for Wisp attestation: the expected-pins document schema, Ed25519 signed-envelope verification, and the TDX quote verifier (@phala/dcap-qvl), consumed by wisp-agent (runtime enforcement) and wisp-proxy (signer + pin bootstrap).",
-  "license": "UNLICENSED",
+  "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -42,7 +42,7 @@
     "vitest": "^4.1.12"
   },
   "publishConfig": {
-    "registry": "https://npm.pkg.github.com"
+    "access": "public"
   },
   "repository": {
     "type": "git",

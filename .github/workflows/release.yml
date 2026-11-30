@@ -10,9 +10,9 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
           cache: pnpm
@@ -27,23 +27,24 @@ jobs:
     needs: test
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    # An admin other than the one who pushed the tag approves the run.
+    environment: npm
     permissions:
       contents: read
-      packages: write
+      id-token: write
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
-          registry-url: https://npm.pkg.github.com
       - run: pnpm install --frozen-lockfile
       # The test job already ran the suites on this commit. Skipping
       # prepublishOnly keeps Chromium and its apt packages out of the job that
-      # holds packages:write. The in-repo GITHUB_TOKEN has packages:write for
-      # this org, so no PAT is needed to publish.
+      # can publish. There is no token: npm trusted publishing (OIDC) authorizes
+      # this workflow, which needs npm >= 11.5.1 and the trusted publisher set
+      # on the package at npmjs.com.
       - run: pnpm build
-      - run: pnpm publish --no-git-checks --ignore-scripts
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - run: npm install -g npm@11.21.3
+      - run: npm publish --ignore-scripts --provenance --access public
