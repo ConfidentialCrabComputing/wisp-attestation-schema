@@ -28,7 +28,7 @@ import {
   SignedPinsErrorKind,
   verifySignedExpectedDocument,
   toEd25519PublicKeyPem,
-} from "@confidentialcrabcomputing/attestation-schema";
+} from "@usewisp/attestation-schema";
 ```
 
 The agent-only fetch path (`fetchSignedExpected`, the root-of-trust constants) and
@@ -150,20 +150,18 @@ Put the public PEM (or its raw 32-byte base64) into the agent's
 `WISP_ATTESTATION_PINS_PUBKEY` (or the embedded default constant); keep the private
 PEM as a CI secret (`WISP_PINS_PRIVATE_KEY`) in **wisp-proxy**, where signing runs.
 
-## Install (GitHub Packages, private registry)
+## Install
 
-This package is published to GitHub Packages under the `confidentialcrabcomputing`
-org. Consumers add to their `.npmrc`:
-
-```
-@confidentialcrabcomputing:registry=https://npm.pkg.github.com
-//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
+```sh
+npm install @usewisp/attestation-schema
 ```
 
-`NODE_AUTH_TOKEN` must hold a token with `read:packages` (a classic PAT, or — for a
-same-org Actions job granted read access to this package — the repo's
-`GITHUB_TOKEN`). See `wisp-agent/docs/attestation-schema-registry-setup.md` for the
-full registry/auth runbook.
+Versions up to 0.4.1 were published privately as
+`@confidentialcrabcomputing/attestation-schema` on GitHub Packages.
+
+## Licence
+
+Apache-2.0, see [`LICENSE`](LICENSE). We do not accept external pull requests.
 
 ## Scripts
 

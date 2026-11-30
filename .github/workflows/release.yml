@@ -29,21 +29,20 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: pnpm
-          registry-url: https://npm.pkg.github.com
       - run: pnpm install --frozen-lockfile
       # The test job already ran the suites on this commit. Skipping
       # prepublishOnly keeps Chromium and its apt packages out of the job that
-      # holds packages:write. The in-repo GITHUB_TOKEN has packages:write for
-      # this org, so no PAT is needed to publish.
+      # can publish. There is no token: npm trusted publishing (OIDC) authorizes
+      # this workflow, which needs npm >= 11.5.1 and the trusted publisher set
+      # on the package at npmjs.com.
       - run: pnpm build
-      - run: pnpm publish --no-git-checks --ignore-scripts
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - run: npm install -g npm@^11.5.1
+      - run: npm publish --ignore-scripts --provenance --access public
