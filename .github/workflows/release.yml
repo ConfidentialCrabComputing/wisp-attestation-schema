@@ -27,6 +27,8 @@ jobs:
     needs: test
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    # An admin other than the one who pushed the tag approves the run.
+    environment: npm
     permissions:
       contents: read
       id-token: write
