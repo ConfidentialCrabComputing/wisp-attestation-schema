@@ -47,3 +47,25 @@ jobs:
       - run: pnpm publish --no-git-checks --ignore-scripts
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-npm:
+    # Public npm, next to GitHub Packages above. Trusted publishing (OIDC)
+    # needs no token. The scope flag is required: .npmrc maps the scope to
+    # GitHub Packages, and a plain --registry flag does not override it.
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: npm install -g npm@^11.5.1
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: npm publish --provenance --access public --ignore-scripts --@confidentialcrabcomputing:registry=https://registry.npmjs.org/
